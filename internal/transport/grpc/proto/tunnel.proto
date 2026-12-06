@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package proto;
+
+option go_package = "github.com/loudmumble/burrow/internal/transport/grpc/proto";
+
+message DataFrame {
+  bytes data = 1;
+}
+
+service Tunnel {
+  rpc Connect(stream DataFrame) returns (stream DataFrame) {}
+}

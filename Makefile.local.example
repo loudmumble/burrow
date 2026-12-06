@@ -1,0 +1,52 @@
+# Makefile.local.example — local build overlay (TRACKED — copy to Makefile.local for local builds)
+#
+# This file adds the anvil-backed evasion/packed stager targets on top of the
+# public Makefile. Keep it out of the public repo. Drop it next to the public
+# Makefile (with the anvil toolkit cloned at $(ANVIL_DIR)) and `make build-all`
+# will pick the extra targets up automatically.
+
+ANVIL_DIR ?= ../anvil
+ANVIL     := $(ANVIL_DIR)/build/anvil
+
+# Make `build-all` also produce the packed stager.
+EXTRA_STAGERS := build-stager-packed
+
+.PHONY: check-anvil build-anvil build-stager-evasion build-stager-packed
+
+# Verify anvil toolkit is available
+check-anvil:
+	@if [ ! -d $(ANVIL_DIR) ]; then \
+		echo "ERROR: anvil directory not found at $(ANVIL_DIR)"; \
+		echo "  Clone anvil next to burrow:"; \
+		echo "    cd .. && git clone ssh://git@git.example.com/loudmumble/anvil.git"; \
+		exit 1; \
+	fi
+
+# Build anvil toolkit (external dependency)
+build-anvil: check-anvil
+	@if [ ! -f $(ANVIL) ]; then \
+		echo "Building anvil toolkit..."; \
+		$(MAKE) -C $(ANVIL_DIR) build || { echo "ERROR: anvil build failed"; exit 1; }; \
+	else \
+		echo "anvil: $(ANVIL) (cached)"; \
+	fi
+	@if [ ! -x $(ANVIL) ]; then \
+		echo "ERROR: anvil binary not executable at $(ANVIL)"; \
+		exit 1; \
+	fi
+
+# Evasion stager: obfuscated strings + hardened build
+build-stager-evasion: build-anvil
+	@echo "=== Evasion stager ==="
+	@rm -rf cmd/stager/_build
+	$(ANVIL) obfuscate go -input cmd/stager/main.go -outdir cmd/stager/_build
+	@cp -n cmd/stager/memexec_*.go cmd/stager/_build/ 2>/dev/null || true
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w" -o $(BUILD_DIR)/$(STAGER)-evasion-linux-amd64 ./cmd/stager/_build/
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags="-s -w" -o $(BUILD_DIR)/$(STAGER)-evasion-windows-amd64.exe ./cmd/stager/_build/
+	@rm -rf cmd/stager/_build
+
+# Packed stager: evasion + custom compression
+build-stager-packed: build-stager-evasion
+	@echo "=== Packed stager ==="
+	$(ANVIL) pack -input $(BUILD_DIR)/$(STAGER)-evasion-linux-amd64 -output $(BUILD_DIR)/$(STAGER)-packed-linux-amd64 -goos linux -goarch amd64
+	$(ANVIL) pack -input $(BUILD_DIR)/$(STAGER)-evasion-windows-amd64.exe -output $(BUILD_DIR)/$(STAGER)-packed-windows-amd64.exe -goos windows -goarch amd64

@@ -1,0 +1,6 @@
+startCommand:
+  type: stdio
+  configSchema: {}
+  commandFunction:
+    - burrow
+    - mcp-server

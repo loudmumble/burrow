@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Vet, Test, Build & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Race-enabled unit & integration tests
+        run: go test -race -count=1 ./...
+
+      - name: Cross-platform build (5 platforms)
+        run: make build
+
+      - name: Stager build
+        run: make build-stager
+
+      - name: Preload shared library build
+        run: make build-preload
+
+      - name: End-to-end smoke suite
+        run: make smoke

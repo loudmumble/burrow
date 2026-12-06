@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BURROW // Operator Console</title>
+  <link rel="stylesheet" href="/static/pico.min.css">
+  <script defer src="/static/alpine.min.js"></script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div class="app-layout" x-data="dashboard()" x-init="init()">
+
+  <!-- ═══ HEADER ══════════════════════════════════════════════════════════ -->
+  <header class="app-header">
+    <div class="header-brand">
+      <span class="brand-glyph">◈</span>
+      BURROW
+      <button class="fp-badge" x-show="serverFingerprint" x-cloak @click="copyFingerprint()" title="Click to copy 4-byte TLS fingerprint">
+        <span class="fp-label">FP</span>
+        <span class="fp-value" x-text="fpCopied ? 'COPIED!' : serverFingerprint"></span>
+      </button>
+    </div>
+    <div class="header-meta">
+      <div class="header-nav-btns">
+        <button class="btn btn-sm" @click="openTopology()">◈ TOPOLOGY</button>
+        <button class="btn btn-sm" @click="openHosts()">◫ HOSTS</button>
+        <button class="btn btn-sm" @click="openProfiles()">▤ PROFILES</button>
+        <button class="btn btn-sm" @click="openSocksChain()">⛓ CHAIN</button>
+        <button class="btn btn-sm" @click="openTunnelClients()">⇄ HTTP TUN</button>
+        <button class="btn btn-sm" @click="openTeam()">◎ TEAM &amp; AUDIT</button>
+        <button class="btn btn-sm" x-show="canWrite()" @click="openRotateModal()">↻ ROTATE AUTH</button>
+      </div>
+      <div class="meta-item" x-show="currentOperator.name" x-cloak>
+        <span class="badge badge-local" x-text="currentOperator.name + ' (' + currentOperator.role + ')'"></span>
+      </div>
+      <div class="meta-item">
+        <span class="agent-count-badge"
+              x-text="sessions.length + ' AGENT' + (sessions.length !== 1 ? 'S' : '')"></span>
+      </div>
+      <div class="meta-item">
+        <span class="status-dot" :class="connected ? 'active pulse' : 'inactive'"></span>
+        <span x-text="connected ? 'SSE LIVE' : 'SSE DOWN'"></span>
+      </div>
+      <div class="meta-item">
+        <button class="auth-btn" @click="openAuthModal()" title="Click to set or update API token">
+          <span x-show="authValid" class="token-ok">● AUTH OK</span>
+          <span x-show="!authValid && token" class="token-missing">✕ AUTH ERR</span>
+          <span x-show="!token" class="token-missing">✕ NO TOKEN</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ═══ STATUS & ERROR BANNERS ══════════════════════════════════════════ -->
+  <div class="status-banner" x-show="statusMessage" x-cloak>
+    <span class="status-banner-icon">✓</span>
+    <span class="status-banner-text" x-text="statusMessage"></span>
+    <button class="status-dismiss" @click="dismissStatus()">Dismiss</button>
+  </div>
+  <div class="error-banner" x-show="errorMessage" x-cloak>
+    <span class="error-banner-icon">⚠</span>
+    <span class="error-banner-text" x-text="errorMessage"></span>
+    <button class="error-dismiss" @click="dismissError()">Dismiss</button>
+  </div>
+
+  <!-- ═══ APP BODY ════════════════════════════════════════════════════════ -->
+  <div class="app-body">
+
+    <!-- ── LEFT: Session sidebar ──────────────────────────────────────── -->
+    <aside class="session-panel">
+
+      <!-- Listeners section -->
+      <div class="panel-heading">// Listeners</div>
+      <div class="listener-list">
+        <template x-for="l in listeners" :key="l.id">
+          <div class="listener-item">
+            <span class="listener-transport" x-text="l.transport"></span>
+            <span class="listener-addr" :title="l.addr" x-text="l.addr"></span>
+            <span class="listener-tls" x-show="l.mtls">[mTLS]</span>
+            <span class="listener-tls" x-show="l.tls && !l.mtls">[TLS]</span>
+            <button class="listener-remove-btn" x-show="canWrite()" @click="removeListener(l.id)" title="Remove listener">✕</button>
+          </div>
+        </template>
+        <div class="listener-empty" x-show="listeners.length === 0">No listeners</div>
+        <div class="listener-add-row" x-show="canWrite()">
+          <select x-model="newListener.transport" @change="onListenerTransportChange()" class="listener-transport-select">
+            <option value="raw">raw</option>
+            <option value="ws">ws</option>
+            <option value="dns">dns</option>
+            <option value="doh">doh</option>
+            <option value="icmp">icmp</option>
+            <option value="http">http</option>
+            <option value="grpc">grpc</option>
+            <option value="quic">quic</option>
+          </select>
+          <input x-model="newListener.addr" placeholder="0.0.0.0:11601" class="listener-addr-input" />
+          <label class="listener-tls-label">
+            <input type="checkbox" x-model="newListener.tls" @change="onListenerTLSChange()"
+                   :disabled="newListener.transport === 'dns' || newListener.transport === 'icmp' || newListener.transport === 'quic'" /> TLS
+          </label>
+          <button @click="addListener()" :disabled="listenerLoading" class="listener-add-btn">+ Add</button>
+        </div>
+      </div>
+
+      <!-- Agent Build section -->
+      <div class="panel-heading">// Agent Build</div>
+      <div class="payload-gen-panel">
+        <div class="payload-gen-row">
+          <input x-model="payloadGen.server" placeholder="10.10.10.1:11601" class="listener-addr-input" style="flex:1" title="Server address" />
+          <select x-model="payloadGen.transport" class="listener-transport-select" title="Transport">
+            <option value="raw">raw</option>
+            <option value="ws">ws</option>
+          </select>
+        </div>
+        <div class="payload-gen-row">
+          <select x-model="payloadGen.os" class="listener-transport-select" title="Target OS">
+            <option value="linux">linux</option>
+            <option value="windows">windows</option>
+            <option value="darwin">darwin</option>
+          </select>
+          <select x-model="payloadGen.arch" class="listener-transport-select" title="Architecture">
+            <option value="amd64">amd64</option>
+            <option value="arm64">arm64</option>
+            <option value="386">386</option>
+          </select>
+          <input x-model="payloadGen.expiry" placeholder="72h" class="listener-transport-select" style="width:60px" title="Cert expiry (e.g. 72h, 24h)" />
+        </div>
+        <div class="payload-gen-row">
+          <label class="listener-tls-label"><input type="checkbox" x-model="payloadGen.use_garble" /> Garble</label>
+          <button @click="genPayload()" :disabled="payloadLoading || !canWrite()" class="listener-add-btn" style="margin-left:auto">
+            <span x-show="!payloadLoading">⬇ Build</span>
+            <span x-show="payloadLoading">...</span>
+          </button>
+        </div>
+        <div x-show="payloadStatus" class="payload-status" :class="payloadStatus.startsWith('Error:') ? 'payload-status-error' : ''" x-text="payloadStatus"></div>
+      </div>
+
+      <div class="panel-heading">// Active Sessions</div>
+      <div class="session-list">
+
+        <template x-for="s in sessions" :key="s.id">
+          <div class="session-item"
+               @click="selectSession(s.id)"
+               :class="{'is-selected': selected === s.id}">
+            <div class="session-item-header">
+              <span class="status-dot" :class="s.active ? 'active' : 'inactive'"></span>
+              <span class="session-os" x-text="osIcon(s.os)"></span>
+              <span class="session-hostname" x-text="s.hostname"></span>
+            </div>
+            <div class="session-ips" x-text="(s.ips || []).join(' · ')"></div>
+            <div class="session-badges" x-show="s.label || s.tun_active || s.tap_active || s.socks_addr || s.rsocks_addr">
+              <span class="pivot-badge pivot-badge-label" x-show="s.label" x-text="s.label"></span>
+              <span class="pivot-badge pivot-badge-active" x-show="s.tun_active">TUN</span>
+              <span class="pivot-badge pivot-badge-active" x-show="s.tap_active">TAP</span>
+              <span class="pivot-badge" x-show="s.socks_addr">SOCKS</span>
+              <span class="pivot-badge pivot-badge-warn" x-show="s.rsocks_addr">R-SOCKS</span>
+            </div>
+            <div class="session-meta">
+              <span class="session-stat">
+                <span class="session-stat-label">TNL </span><span class="session-stat-value" x-text="s.tunnel_count"></span>
+              </span>
+              <span class="session-stat">
+                <span class="session-stat-label">RTE </span><span class="session-stat-value" x-text="s.route_count"></span>
+              </span>
+              <span class="session-stat" x-text="timeAgo(s.created_at)"></span>
+            </div>
+            <div class="session-bytes">
+              <span class="bytes-in"  x-text="formatBytes(s.bytes_in)"></span>
+              <span class="bytes-out" x-text="formatBytes(s.bytes_out)"></span>
+            </div>
+          </div>
+        </template>
+
+        <div class="session-empty" x-show="sessions.length === 0">
+          No sessions active
+        </div>
+
+      </div>
+    </aside>
+
+    <!-- ── RIGHT: Detail panel (session selected) ─────────────────────── -->
+    <div class="detail-panel" x-show="selected" x-cloak>
+
+      <!-- Session header -->
+      <div class="session-header">
+        <div class="session-title-row">
+          <span class="status-dot"
+                :class="selectedSessionData && selectedSessionData.active ? 'active' : 'inactive'"></span>
+          <span class="session-os-lg"
+                x-text="osIcon(selectedSessionData ? selectedSessionData.os : '')"></span>
+          <span class="session-title-hostname"
+                x-text="selectedSessionData ? selectedSessionData.hostname : ''"></span>
+          <span class="pivot-badge pivot-badge-label"
+                x-show="selectedSessionData && selectedSessionData.label"
+                x-text="selectedSessionData ? selectedSessionData.label : ''"></span>
+        </div>
+        <div class="session-detail-grid">
+          <div class="detail-item">
+            <span class="detail-label">Session ID</span>
+            <div class="session-id-row">
+              <span class="detail-value"
+                    x-text="truncateId(selectedSessionData ? selectedSessionData.id : '')"></span>
+              <button class="copy-btn"
+                      @click="copyToClipboard(selectedSessionData ? selectedSessionData.id : '')"
+                      title="Copy full session ID">COPY</button>
+            </div>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Operating System</span>
+            <span class="detail-value"
+                  x-text="selectedSessionData ? selectedSessionData.os : ''"></span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">IP Addresses</span>
+            <span class="detail-value"
+                  x-text="selectedSessionData ? (selectedSessionData.ips || []).join(', ') : ''"></span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Connected</span>
+            <span class="detail-value"
+                  x-text="selectedSessionData ? timeAgo(selectedSessionData.created_at) : ''"></span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Bytes In</span>
+            <span class="detail-value ok"
+                  x-text="selectedSessionData ? formatBytes(selectedSessionData.bytes_in) : ''"></span>
+          </div>
+          <div class="detail-item">
+            <span class="detail-label">Bytes Out</span>
+            <span class="detail-value accent"
+                  x-text="selectedSessionData ? formatBytes(selectedSessionData.bytes_out) : ''"></span>
+          </div>
+          <div class="detail-item" x-show="selectedSessionData && selectedSessionData.transport">
+            <span class="detail-label">Transport</span>
+            <span class="detail-value"
+                  x-text="selectedSessionData ? selectedSessionData.transport : ''"></span>
+          </div>
+          <div class="detail-item" x-show="selectedSessionData && selectedSessionData.agent_version">
+            <span class="detail-label">Agent Version</span>
+            <span class="detail-value"
+                  x-text="selectedSessionData ? selectedSessionData.agent_version : ''"></span>
+          </div>
+          <div class="detail-item" x-show="selectedSessionData && selectedSessionData.socks_addr">
+            <span class="detail-label">SOCKS5</span>
+            <span class="detail-value ok"
+                  x-text="selectedSessionData ? selectedSessionData.socks_addr : ''"></span>
+          </div>
+        </div>
+        <div class="session-actions">
+          <input type="text" class="session-label-input" placeholder="Label..." x-model="sessionLabelInput" :disabled="!canWrite()" />
+          <button class="btn btn-sm" @click="saveSessionLabel()" :disabled="!canWrite()">🏷 LABEL</button>
+          <button class="btn btn-sm" x-show="!sessionLockedBy" @click="lockSelectedSession()" :disabled="!canWrite()">🔒 LOCK</button>
+          <button class="btn btn-sm" x-show="sessionLockedBy" @click="unlockSelectedSession()" :disabled="!canWrite()" x-text="'🔓 UNLOCK (' + sessionLockedBy + ')'"></button>
+          <button class="btn btn-sm" @click="openSleepModal()" :disabled="!canWrite()">💤 SLEEP</button>
+          <button class="btn btn-sm" @click="openUpgradeModal()" :disabled="!canWrite()">⬆ UPGRADE</button>
+          <button class="btn btn-sm" @click="disconnectSession()" :disabled="!canWrite()" title="Close current connection (agent may reconnect)">⏏ DISCONNECT</button>
+          <button class="btn btn-sm btn-danger" @click="terminateAgent()" :disabled="!canWrite()" title="Permanently stop remote agent process">⏹ STOP AGENT</button>
+        </div>
+      </div>
+
+      <!-- ── Tunnels section ─────────────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// Tunnels</span>
+          <span class="section-count" x-text="tunnels.length"></span>
+        </div>
+
+        <div class="table-wrap" x-show="tunnels.length > 0">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Direction</th>
+                <th>Listen Addr</th>
+                <th>Remote Addr</th>
+                <th>Proto</th>
+                <th class="col-status">Status</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-for="t in tunnels" :key="t.id">
+                <tr>
+                  <td><span :class="directionBadgeClass(t.direction)" x-text="t.direction"></span></td>
+                  <td x-text="t.listen_addr"></td>
+                  <td x-text="t.remote_addr"></td>
+                  <td><span :class="protoBadgeClass(t.protocol)" x-text="t.protocol"></span></td>
+                  <td class="td-wrap">
+                    <span :class="t.active ? 'badge badge-active' : (t.pending ? 'badge badge-pending' : (t.error ? 'badge badge-error' : 'badge badge-inactive'))"
+                          x-text="t.active ? 'ACTIVE' : (t.pending ? 'PENDING' : (t.error ? 'ERROR' : 'STOPPED'))"></span>
+                    <span class="tunnel-error" x-show="t.error" x-text="t.error"></span>
+                  </td>
+                  <td class="col-action">
+                    <button class="btn-toggle"
+                            x-show="!t.pending && canWrite()"
+                            @click="t.active ? stopTunnel(t.id) : startTunnel(t.id)"
+                            :title="t.active ? 'Stop tunnel' : 'Start tunnel'"
+                            x-text="t.active ? '⏸' : '▶'"></button>
+                    <button class="btn-icon-danger"
+                            x-show="canWrite()"
+                            @click="removeTunnel(t.id)"
+                            title="Remove tunnel">🗑</button>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-empty" x-show="tunnels.length === 0">
+          No tunnels configured
+        </div>
+
+        <!-- Add tunnel form -->
+        <form @submit.prevent="addTunnel()" x-show="canWrite()">
+          <div class="form-row">
+            <select x-model="newTunnel.direction" class="select-sm">
+              <option value="local">local</option>
+              <option value="remote">remote (reverse)</option>
+              <option value="relay">relay (chain)</option>
+            </select>
+            <input type="text" placeholder="0.0.0.0:8080" x-model="newTunnel.listen">
+            <input type="text" placeholder="10.0.0.1:80 (optional for relay)" x-model="newTunnel.remote">
+            <select x-model="newTunnel.protocol" class="select-sm">
+              <option value="tcp">tcp</option>
+              <option value="udp">udp</option>
+            </select>
+            <button type="submit" class="btn btn-primary">+ ADD</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- ── Routes section ─────────────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// Routes</span>
+          <span class="section-count" x-text="routes.length"></span>
+        </div>
+
+        <div class="table-wrap" x-show="routes.length > 0">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>CIDR</th>
+                <th class="col-status">Status</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-for="rt in routes" :key="rt.cidr">
+                <tr>
+                  <td x-text="rt.cidr"></td>
+                  <td>
+                    <span :class="rt.active ? 'badge badge-active' : 'badge badge-inactive'"
+                          x-text="rt.active ? 'ACTIVE' : 'INACTIVE'"></span>
+                  </td>
+                  <td class="col-action">
+                    <button class="btn-icon-danger"
+                            x-show="canWrite()"
+                            @click="removeRoute(rt.cidr)"
+                            title="Remove route">🗑</button>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-empty" x-show="routes.length === 0">
+          No routes configured
+        </div>
+
+        <!-- Add route form -->
+        <form @submit.prevent="addRoute()" x-show="canWrite()">
+          <div class="form-row">
+            <input type="text" placeholder="10.0.0.0/24" x-model="newRoute.cidr">
+            <button type="submit" class="btn btn-primary">+ ADD</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- ── TUN Interface section ───────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// TUN Interface</span>
+          <span class="section-count"
+                :class="selectedSessionData && selectedSessionData.tun_active ? 'count-active' : ''"
+                x-text="selectedSessionData && selectedSessionData.tun_active ? 'ON' : 'OFF'"></span>
+        </div>
+        <div class="tun-controls">
+          <div class="tun-status-row">
+            <span class="status-dot"
+                  :class="selectedSessionData && selectedSessionData.tun_active ? 'active' : 'inactive'"></span>
+            <span class="tun-status-text"
+                  x-text="selectedSessionData && selectedSessionData.tun_active ? ('TUN active — transparent routing via ' + (selectedSessionData.tun_iface || 'burrow0')) : 'TUN inactive — start to enable transparent pivoting'"></span>
+          </div>
+          <div class="tun-btn-row" x-show="canWrite()">
+            <button class="btn btn-primary"
+                    x-show="!(selectedSessionData && selectedSessionData.tun_active)"
+                    @click="startTun()"
+                    :disabled="tunLoading">▶ START TUN</button>
+            <button class="btn btn-stop"
+                    x-show="selectedSessionData && selectedSessionData.tun_active"
+                    @click="stopTun()"
+                    :disabled="tunLoading">⏹ STOP TUN</button>
+            <span class="tun-hint" x-show="!(selectedSessionData && selectedSessionData.tun_active)">Requires root on server. Add routes after starting.</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── TAP Interface section ───────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// TAP Interface</span>
+          <span class="section-count"
+                :class="selectedSessionData && selectedSessionData.tap_active ? 'count-active' : ''"
+                x-text="selectedSessionData && selectedSessionData.tap_active ? 'ON' : 'OFF'"></span>
+        </div>
+        <div class="tun-controls">
+          <div class="tun-status-row">
+            <span class="status-dot"
+                  :class="selectedSessionData && selectedSessionData.tap_active ? 'active' : 'inactive'"></span>
+            <span class="tun-status-text"
+                  x-text="selectedSessionData && selectedSessionData.tap_active ? 'TAP active — L2 pivot' : 'TAP inactive — start to enable Layer 2 pivoting'"></span>
+          </div>
+          <template x-if="!(selectedSessionData && selectedSessionData.tap_active) && canWrite()">
+            <div class="tun-btn-row">
+              <input type="text" placeholder="10.10.10.200/24" x-model="newTapCidr" style="max-width:170px">
+              <input type="text" placeholder="Agent iface (auto)" x-model="newTapAgentIface" style="max-width:150px">
+              <input type="text" placeholder="Relay ports (22,80,445)" x-model="newTapRelayPorts" style="max-width:190px">
+              <button class="btn btn-primary" @click="startTap()" :disabled="tapLoading || !newTapCidr.trim()">▶ START TAP</button>
+              <span class="tun-hint">CIDR required. Agent iface &amp; relay ports optional.</span>
+            </div>
+          </template>
+          <template x-if="selectedSessionData && selectedSessionData.tap_active && canWrite()">
+            <div class="tun-btn-row">
+              <button class="btn btn-stop" @click="stopTap()" :disabled="tapLoading">⏹ STOP TAP</button>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- ── SOCKS5 Proxy section ───────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// SOCKS5 Proxy</span>
+          <span class="section-count"
+                :class="selectedSessionData && selectedSessionData.socks_addr ? 'count-active' : ''"
+                x-text="selectedSessionData && selectedSessionData.socks_addr ? 'ON' : 'OFF'"></span>
+        </div>
+        <div class="tun-controls">
+          <div class="tun-status-row">
+            <span class="status-dot"
+                  :class="selectedSessionData && selectedSessionData.socks_addr ? 'active' : 'inactive'"></span>
+            <span class="tun-status-text"
+                  x-text="selectedSessionData && selectedSessionData.socks_addr ? 'SOCKS5 active — ' + selectedSessionData.socks_addr : 'SOCKS5 inactive'"></span>
+          </div>
+          <template x-if="!(selectedSessionData && selectedSessionData.socks_addr) && canWrite()">
+            <div class="tun-btn-row">
+              <input type="text" placeholder="127.0.0.1:1080" x-model="newSocksListen" style="max-width:170px">
+              <input type="text" placeholder="Username (optional)" x-model="newSocksUser" style="max-width:140px">
+              <input type="password" placeholder="Password (optional)" x-model="newSocksPass" style="max-width:140px">
+              <button class="btn btn-primary" @click="startSocks()" :disabled="socksLoading">▶ START SOCKS5</button>
+            </div>
+          </template>
+          <template x-if="selectedSessionData && selectedSessionData.socks_addr && canWrite()">
+            <div class="tun-btn-row">
+              <button class="btn btn-stop" @click="stopSocks()" :disabled="socksLoading">⏹ STOP SOCKS5</button>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- ── Reverse SOCKS5 section ─────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// Reverse SOCKS5</span>
+          <span class="section-count"
+                :class="selectedSessionData && selectedSessionData.rsocks_addr ? 'count-active' : ''"
+                x-text="selectedSessionData && selectedSessionData.rsocks_addr ? 'ON' : 'OFF'"></span>
+        </div>
+        <div class="tun-controls">
+          <div class="tun-status-row">
+            <span class="status-dot"
+                  :class="selectedSessionData && selectedSessionData.rsocks_addr ? 'active' : 'inactive'"></span>
+            <span class="tun-status-text"
+                  x-text="selectedSessionData && selectedSessionData.rsocks_addr ? 'Reverse SOCKS5 active on agent — ' + selectedSessionData.rsocks_addr : 'Reverse SOCKS5 inactive — agent-side listener'"></span>
+          </div>
+          <template x-if="!(selectedSessionData && selectedSessionData.rsocks_addr) && canWrite()">
+            <div class="tun-btn-row">
+              <input type="text" placeholder="0.0.0.0:1080" x-model="newRsocksListen" style="max-width:190px">
+              <button class="btn btn-primary" @click="startRsocks()" :disabled="rsocksLoading">▶ START R.SOCKS5</button>
+            </div>
+          </template>
+          <template x-if="selectedSessionData && selectedSessionData.rsocks_addr && canWrite()">
+            <div class="tun-btn-row">
+              <button class="btn btn-stop" @click="stopRsocks()" :disabled="rsocksLoading">⏹ STOP R.SOCKS5</button>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- ── Command Execution section ───────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// Execute Command</span>
+        </div>
+        <form @submit.prevent="execCommand()" x-show="canWrite()">
+          <div class="form-row">
+            <input type="text"
+                   placeholder="whoami, dir C:\, cat /etc/hostname ..."
+                   x-model="execInput"
+                   :disabled="execLoading"
+                   @keydown.enter.prevent="execCommand()">
+            <button type="submit" class="btn btn-primary" :disabled="execLoading || !execInput.trim()">
+              <span x-show="!execLoading">▶ RUN</span>
+              <span x-show="execLoading">…</span>
+            </button>
+          </div>
+        </form>
+        <div class="exec-output" x-show="execOutput !== null">
+          <div class="exec-output-header">
+            <span class="exec-output-label">OUTPUT</span>
+            <button class="copy-btn" @click="copyToClipboard(execOutput || '')" title="Copy output">COPY</button>
+          </div>
+          <pre class="exec-output-pre" x-text="execOutput"></pre>
+          <div class="exec-output-error" x-show="execError" x-text="execError"></div>
+        </div>
+      </div>
+
+      <!-- ── File Operations section ─────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// File Operations</span>
+        </div>
+
+        <div class="file-ops-grid">
+          <!-- Download -->
+          <div class="file-op-block">
+            <div class="file-op-label">Download from target</div>
+            <form @submit.prevent="downloadFile()" x-show="canWrite()">
+              <div class="form-row">
+                <input type="text"
+                       placeholder="/etc/passwd, C:\Users\..."
+                       x-model="downloadPath"
+                       :disabled="downloadLoading">
+                <button type="submit" class="btn btn-primary" :disabled="downloadLoading || !downloadPath.trim()">
+                  <span x-show="!downloadLoading">↓ GET</span>
+                  <span x-show="downloadLoading">…</span>
+                </button>
+              </div>
+            </form>
+            <div class="file-result" x-show="downloadResult">
+              <div class="exec-output-header" x-show="_downloadData !== null">
+                <span class="exec-output-label" x-text="downloadFileName || 'DOWNLOAD'"></span>
+                <span class="file-size" x-text="downloadSize"></span>
+                <button class="copy-btn" @click="saveDownload()" title="Save to disk">SAVE</button>
+              </div>
+              <div class="exec-output-error" x-show="downloadError" x-text="downloadError"></div>
+            </div>
+          </div>
+
+          <!-- Upload -->
+          <div class="file-op-block">
+            <div class="file-op-label">Upload to target</div>
+            <form @submit.prevent="uploadFile()" x-show="canWrite()">
+              <div class="form-row">
+                <input type="text"
+                       placeholder="Remote path: /tmp/file.bin"
+                       x-model="uploadPath"
+                       :disabled="uploadLoading">
+                <label class="btn" :class="uploadFileData !== null ? 'btn-primary' : ''"
+                       :style="uploadLoading ? 'pointer-events:none;opacity:0.5' : ''">
+                  <span x-text="uploadFileName || '📎 FILE'"></span>
+                  <input type="file" hidden class="hidden-file-input" x-ref="uploadInput"
+                         @change="handleFileSelect($event)"
+                         :disabled="uploadLoading">
+                </label>
+                <button type="submit" class="btn btn-primary" :disabled="uploadLoading || uploadFileData === null || !uploadPath.trim()">
+                  <span x-show="!uploadLoading">↑ PUT</span>
+                  <span x-show="uploadLoading">…</span>
+                </button>
+              </div>
+            </form>
+            <div class="exec-output-error" x-show="uploadError" x-text="uploadError"></div>
+            <div class="file-success" x-show="uploadSuccess" x-text="uploadSuccess"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── Network Discovery section ─────────────────────────────────── -->
+      <div class="section">
+        <div class="section-heading">
+          <span class="section-title">// Network Discovery</span>
+          <span class="section-count" x-text="scanResults.length"></span>
+        </div>
+        <form @submit.prevent="runSubnetScan()">
+          <div class="form-row">
+            <input type="text" placeholder="CIDR e.g. 10.0.0.0/24" x-model="scanCidr" :disabled="scanLoading || !canWrite()">
+            <input type="text" placeholder="Ports e.g. 22,80,443" x-model="scanPorts" :disabled="scanLoading || !canWrite()">
+            <button type="submit" class="btn btn-primary" x-show="canWrite()" :disabled="scanLoading || !scanCidr.trim()">
+              <span x-show="!scanLoading">SCAN</span>
+              <span x-show="scanLoading">…</span>
+            </button>
+            <button type="button" class="btn" @click="fetchScanResults()">REFRESH</button>
+            <button type="button" class="btn" @click="fetchSuggestedRoutes()">SUGGEST ROUTES</button>
+            <button type="button" class="btn btn-danger" x-show="canWrite()" @click="clearScanResults()">CLEAR</button>
+          </div>
+        </form>
+        <div class="suggest-row" x-show="suggestedRoutes.length > 0" x-cloak>
+          <span class="file-op-label">Suggested Routes:</span>
+          <template x-for="cidr in suggestedRoutes" :key="cidr">
+            <button type="button" class="btn btn-sm btn-primary"
+                    :disabled="!canWrite()"
+                    @click="addSuggestedRoute(cidr)"
+                    x-text="'+ ' + cidr"></button>
+          </template>
+        </div>
+        <div class="table-wrap" x-show="scanResults.length > 0">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>IP</th>
+                <th>Pivotable</th>
+                <th>Open Ports &amp; Services</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-for="h in scanResults" :key="h.ip || h.IP">
+                <tr>
+                  <td x-text="h.ip || h.IP"></td>
+                  <td x-text="h.pivotable ? 'yes' : '—'"></td>
+                  <td class="td-wrap" x-text="formatScanPorts(h)"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+    </div><!-- /detail-panel -->
+
+    <!-- ── RIGHT: Empty state (no session selected) ───────────────────── -->
+    <div class="detail-panel detail-empty" x-show="!selected">
+      <div class="empty-glyph">◈</div>
+      <div class="empty-text">Select a session to begin</div>
+    </div>
+
+  </div><!-- /app-body -->
+
+  <!-- Auth token modal -->
+  <dialog id="auth-modal" @click="if ($event.target === $el) $el.close()">
+    <form method="dialog" @submit.prevent="submitAuthToken()">
+      <h3>API Authentication</h3>
+      <p>Enter the operator bearer token printed by the server.</p>
+      <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+      <div class="form-row">
+        <label>Token</label>
+        <input type="password" x-model="authTokenInput" placeholder="Paste bearer token..." autocomplete="off" style="flex:1">
+      </div>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary" :disabled="!authTokenInput.trim()">Connect</button>
+        <button type="button" class="btn" @click="clearAuthToken()" x-show="token">Sign Out</button>
+        <button type="button" class="btn" @click="document.getElementById('auth-modal').close()">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Sleep modal -->
+  <dialog id="sleep-modal" @click="if ($event.target === $el) $el.close()">
+    <form method="dialog" @submit.prevent="sleepAgent()">
+      <h3>Sleep Agent</h3>
+      <p>Pause the agent connection for N seconds (±10% jitter).</p>
+      <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+      <div class="form-row">
+        <label>Seconds</label>
+        <input type="number" x-model.number="sleepSeconds" min="1" style="width:90px">
+      </div>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary" :disabled="sleepLoading || !sleepSeconds || sleepSeconds < 1">
+          <span x-show="!sleepLoading">💤 Sleep</span>
+          <span x-show="sleepLoading">…</span>
+        </button>
+        <button type="button" class="btn" @click="document.getElementById('sleep-modal').close()">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Upgrade modal -->
+  <dialog id="upgrade-modal" @click="if ($event.target === $el) $el.close()">
+    <form method="dialog" @submit.prevent="upgradeAgent()">
+      <h3>Upgrade Agent</h3>
+      <p>Push a new binary to the agent for in-place upgrade.</p>
+      <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+      <div class="form-row">
+        <label>Binary</label>
+        <input type="file" x-ref="upgradeInput" @change="handleUpgradeFileSelect($event)">
+      </div>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary" :disabled="upgradeLoading || !upgradeFileData">
+          <span x-show="!upgradeLoading">⬆ Upgrade</span>
+          <span x-show="upgradeLoading">…</span>
+        </button>
+        <button type="button" class="btn" @click="document.getElementById('upgrade-modal').close()">Cancel</button>
+      </div>
+      <div class="modal-success" x-show="upgradeStatus" x-text="upgradeStatus"></div>
+    </form>
+  </dialog>
+
+  <dialog id="topology-modal" class="modal-wide" @click="if ($event.target === $el) $el.close()">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+      <h3 style="margin:0">Network Topology</h3>
+      <div style="display:flex;gap:6px">
+        <button type="button" class="btn btn-sm" @click="fetchTopology()">↻ Refresh</button>
+        <button type="button" class="btn btn-sm" @click="document.getElementById('topology-modal').close()">Close</button>
+      </div>
+    </div>
+    <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+    <pre class="exec-output" style="max-height:60vh;overflow:auto;white-space:pre" x-text="topologyLoading ? 'Loading...' : (topologyText || 'No topology data available.')"></pre>
+  </dialog>
+
+  <dialog id="hosts-modal" class="modal-wide" @click="if ($event.target === $el) $el.close()">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+      <h3 style="margin:0">Host Notes</h3>
+      <button type="button" class="btn btn-sm" @click="document.getElementById('hosts-modal').close()">Close</button>
+    </div>
+    <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+    <div class="modal-success" x-show="modalSuccess" x-text="modalSuccess"></div>
+    <form @submit.prevent="saveHostNote()" x-show="canWrite()" style="margin-bottom:1rem">
+      <div class="form-row">
+        <input type="text" placeholder="Host IP (e.g. 10.0.0.5)" x-model="newHostNote.ip">
+        <input type="text" placeholder="Note..." x-model="newHostNote.note">
+        <button type="submit" class="btn btn-primary" :disabled="!newHostNote.ip.trim()">Save</button>
+      </div>
+    </form>
+    <div class="table-wrap" x-show="hostNotesList.length > 0">
+      <table class="data-table">
+        <thead><tr><th>IP</th><th>Note</th><th x-show="canWrite()"></th></tr></thead>
+        <tbody>
+          <template x-for="item in hostNotesList" :key="item.ip">
+            <tr>
+              <td x-text="item.ip"></td>
+              <td class="td-wrap" x-text="item.note"></td>
+              <td class="col-action" x-show="canWrite()">
+                <button type="button" class="btn-icon-danger" @click="deleteHostNote(item.ip)" title="Delete host note">🗑</button>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-empty" x-show="hostNotesList.length === 0">No host notes saved</div>
+  </dialog>
+
+  <dialog id="profiles-modal" class="modal-wide" @click="if ($event.target === $el) $el.close()">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+      <h3 style="margin:0">Tunnel Profiles</h3>
+      <button type="button" class="btn btn-sm" @click="document.getElementById('profiles-modal').close()">Close</button>
+    </div>
+    <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+    <div class="modal-success" x-show="modalSuccess" x-text="modalSuccess"></div>
+    <p x-show="!selected" style="color:var(--amber);font-size:12px">Select a session first to save or apply a tunnel profile.</p>
+    <form @submit.prevent="saveCurrentProfile()" x-show="canWrite()" style="margin-bottom:1rem">
+      <div class="form-row">
+        <input type="text" placeholder="Profile name" x-model="newProfileName">
+        <button type="submit" class="btn btn-primary" :disabled="!selected || !newProfileName.trim()">Save Current Tunnels</button>
+      </div>
+    </form>
+    <div class="table-wrap" x-show="profilesList.length > 0">
+      <table class="data-table">
+        <thead><tr><th>Name</th><th>Tunnels</th><th>Actions</th></tr></thead>
+        <tbody>
+          <template x-for="p in profilesList" :key="p.name">
+            <tr>
+              <td x-text="p.name"></td>
+              <td x-text="(p.entries || []).length"></td>
+              <td style="display:flex;gap:6px">
+                <button type="button" class="btn btn-sm btn-primary" :disabled="!selected || !canWrite()" @click="loadProfileToSession(p.name)">Apply</button>
+                <button type="button" class="btn btn-sm btn-danger" x-show="canWrite()" @click="deleteProfile(p.name)">Delete</button>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-empty" x-show="profilesList.length === 0">No profiles saved</div>
+  </dialog>
+
+  <dialog id="team-modal" class="modal-wide" @click="if ($event.target === $el) $el.close()">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+      <h3 style="margin:0">Team Operators, Notes &amp; Audit Log</h3>
+      <button type="button" class="btn btn-sm" @click="document.getElementById('team-modal').close()">Close</button>
+    </div>
+    <div class="modal-tabs">
+      <button type="button" class="btn btn-sm" :class="teamTab === 'team' ? 'btn-primary' : ''" @click="teamTab = 'team'">Operators &amp; Notes</button>
+      <button type="button" class="btn btn-sm" :class="teamTab === 'audit' ? 'btn-primary' : ''" @click="teamTab = 'audit'; fetchAuditLog()">Audit Log</button>
+    </div>
+    <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+    <div class="modal-success" x-show="modalSuccess" x-text="modalSuccess"></div>
+
+    <div x-show="teamTab === 'team'">
+      <h4>Operators</h4>
+      <form @submit.prevent="createOperator()" x-show="currentOperator.role === 'admin'" style="margin-bottom:0.75rem">
+        <div class="form-row">
+          <input type="text" placeholder="Operator name" x-model="newOperator.name">
+          <select x-model="newOperator.role" class="select-sm">
+            <option value="operator">operator</option>
+            <option value="viewer">viewer</option>
+            <option value="admin">admin</option>
+          </select>
+          <button type="submit" class="btn btn-primary" :disabled="!newOperator.name.trim()">+ Add</button>
+        </div>
+      </form>
+      <div x-show="createdOperatorToken" class="modal-success" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:0.75rem">
+        <span>New token: <code x-text="createdOperatorToken"></code></span>
+        <button type="button" class="btn btn-sm" @click="copyCreatedToken()" x-text="operatorTokenCopied ? 'Copied!' : 'Copy'"></button>
+      </div>
+      <div class="table-wrap" x-show="operatorsList.length > 0" style="margin-bottom:1rem">
+        <table class="data-table">
+          <thead><tr><th>Name</th><th>Role</th><th></th></tr></thead>
+          <tbody>
+            <template x-for="op in operatorsList" :key="op.name">
+              <tr>
+                <td x-text="op.name"></td>
+                <td x-text="op.role"></td>
+                <td class="col-action">
+                  <button type="button" class="btn btn-sm btn-danger" x-show="currentOperator.role === 'admin'" @click="removeOperator(op.name)">Remove</button>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-empty" x-show="operatorsList.length === 0" style="margin-bottom:1rem">No operators configured</div>
+
+      <h4>Shared Notes</h4>
+      <form @submit.prevent="addSharedEntry()" x-show="canWrite()" style="margin-bottom:0.75rem">
+        <div class="form-row">
+          <select x-model="newSharedEntry.type" class="select-sm">
+            <option value="finding">finding</option>
+            <option value="note">note</option>
+            <option value="credential">credential</option>
+            <option value="hash">hash</option>
+          </select>
+          <input type="text" placeholder="Host" x-model="newSharedEntry.host">
+          <input type="text" placeholder="Details..." x-model="newSharedEntry.data">
+          <button type="submit" class="btn btn-primary" :disabled="!newSharedEntry.data.trim()">+ Add</button>
+        </div>
+      </form>
+      <div class="table-wrap" x-show="sharedEntries.length > 0">
+        <table class="data-table">
+          <thead><tr><th>Type</th><th>Host</th><th>Details</th><th>By</th></tr></thead>
+          <tbody>
+            <template x-for="e in sharedEntries" :key="e.id">
+              <tr>
+                <td x-text="e.type"></td>
+                <td x-text="e.host || '—'"></td>
+                <td class="td-wrap" x-text="e.data"></td>
+                <td x-text="e.added_by"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-empty" x-show="sharedEntries.length === 0">No shared notes recorded</div>
+    </div>
+
+    <div x-show="teamTab === 'audit'">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5rem">
+        <h4 style="margin:0">Recent Operator Actions</h4>
+        <button type="button" class="btn btn-sm" @click="fetchAuditLog()">↻ Refresh</button>
+      </div>
+      <div class="table-wrap" x-show="auditLogList.length > 0" style="max-height:55vh;overflow-y:auto">
+        <table class="data-table">
+          <thead><tr><th>Time</th><th>Operator</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead>
+          <tbody>
+            <template x-for="(ev, idx) in auditLogList" :key="idx">
+              <tr>
+                <td x-text="ev.time ? timeAgo(ev.time) : '—'"></td>
+                <td x-text="ev.operator || '—'"></td>
+                <td x-text="ev.action || '—'"></td>
+                <td x-text="ev.target || '—'"></td>
+                <td class="td-wrap" x-text="ev.detail || '—'"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-empty" x-show="auditLogList.length === 0">No audit entries recorded</div>
+    </div>
+  </dialog>
+
+  <dialog id="rotate-modal" @click="if ($event.target === $el) $el.close()">
+    <form method="dialog" @submit.prevent="rotateAuthToken()">
+      <h3>Rotate Agent Auth Token</h3>
+      <p>Issues a new challenge-response token while keeping the previous token valid during the grace period.</p>
+      <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+      <div class="form-row">
+        <label>Grace Period</label>
+        <input type="text" x-model="rotateGracePeriod" placeholder="24h" style="width:100px">
+      </div>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary" :disabled="rotateLoading">
+          <span x-show="!rotateLoading">↻ Rotate</span>
+          <span x-show="rotateLoading">…</span>
+        </button>
+        <button type="button" class="btn" @click="document.getElementById('rotate-modal').close()">Close</button>
+      </div>
+      <div class="modal-success" x-show="rotateStatus" x-text="rotateStatus"></div>
+    </form>
+  </dialog>
+
+  <dialog id="socks-chain-modal" class="modal-wide" @click="if ($event.target === $el) $el.close()">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+      <h3 style="margin:0">Chained Multi-Hop SOCKS5</h3>
+      <button type="button" class="btn btn-sm" @click="document.getElementById('socks-chain-modal').close()">Close</button>
+    </div>
+    <p>Select 2 or more sessions in hop order to launch a chained SOCKS5 proxy.</p>
+    <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+    <div class="modal-success" x-show="modalSuccess" x-text="modalSuccess"></div>
+    <div class="table-wrap" x-show="sessions.length > 0" style="margin-bottom:0.75rem">
+      <table class="data-table">
+        <thead><tr><th>Hop</th><th>Session</th><th>Host</th><th>Remote IP</th></tr></thead>
+        <tbody>
+          <template x-for="s in sessions" :key="s.id">
+            <tr>
+              <td>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="checkbox" :checked="socksChainIds.includes(s.id)" @change="toggleChainSession(s.id)">
+                  <span x-text="socksChainIds.includes(s.id) ? ('#' + (socksChainIds.indexOf(s.id) + 1)) : '—'"></span>
+                </label>
+              </td>
+              <td x-text="truncateId(s.id)"></td>
+              <td x-text="s.hostname + (s.label ? ' [' + s.label + ']' : '')"></td>
+              <td x-text="s.remote_ip"></td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-empty" x-show="sessions.length === 0" style="margin-bottom:0.75rem">No active sessions available</div>
+    <form @submit.prevent="startSocksChain()" x-show="canWrite()">
+      <div class="form-row">
+        <label>Listen</label>
+        <input type="text" x-model="socksChainListen" placeholder="127.0.0.1:1090" style="flex:1">
+        <button type="submit" class="btn btn-primary" :disabled="socksChainLoading || socksChainIds.length < 2">
+          <span x-show="!socksChainLoading">⛓ Launch Chain</span>
+          <span x-show="socksChainLoading">…</span>
+        </button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="tunnel-clients-modal" class="modal-wide" @click="if ($event.target === $el) $el.close()">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.75rem">
+      <h3 style="margin:0">HTTP Tunnel Clients</h3>
+      <div style="display:flex;gap:6px">
+        <button type="button" class="btn btn-sm" @click="fetchTunnelClients()">↻ Refresh</button>
+        <button type="button" class="btn btn-sm" @click="document.getElementById('tunnel-clients-modal').close()">Close</button>
+      </div>
+    </div>
+    <div class="modal-error" x-show="modalError" x-text="modalError"></div>
+    <div class="modal-success" x-show="modalSuccess" x-text="modalSuccess"></div>
+    <form @submit.prevent="startTunnelClient()" x-show="canWrite()" style="margin-bottom:1rem">
+      <div class="form-row" style="margin-bottom:6px">
+        <input type="text" placeholder="Endpoint URL (https://host/tunnel.php)" x-model="newTunnelClient.server_url" style="flex:2">
+        <input type="password" placeholder="Pre-shared key" x-model="newTunnelClient.key" autocomplete="off" style="flex:1">
+      </div>
+      <div class="form-row">
+        <input type="text" placeholder="SOCKS5 listen (127.0.0.1:1080)" x-model="newTunnelClient.socks_addr" style="flex:1">
+        <label class="listener-tls-label">
+          <input type="checkbox" x-model="newTunnelClient.secure"> Verify TLS
+        </label>
+        <button type="submit" class="btn btn-primary" :disabled="tunnelClientLoading || !newTunnelClient.server_url.trim() || !newTunnelClient.key.trim()">
+          <span x-show="!tunnelClientLoading">+ Start Client</span>
+          <span x-show="tunnelClientLoading">…</span>
+        </button>
+      </div>
+    </form>
+    <div class="table-wrap" x-show="tunnelClients.length > 0">
+      <table class="data-table">
+        <thead><tr><th>URL</th><th>SOCKS5</th><th>Status</th><th>Traffic</th><th x-show="canWrite()"></th></tr></thead>
+        <tbody>
+          <template x-for="tc in tunnelClients" :key="tc.id">
+            <tr>
+              <td class="td-wrap" x-text="tc.server_url"></td>
+              <td x-text="tc.socks_addr"></td>
+              <td>
+                <span :class="tc.status === 'active' || tc.status === 'connected' ? 'badge badge-active' : (tc.error ? 'badge badge-error' : 'badge badge-inactive')"
+                      x-text="tc.status || 'active'"></span>
+                <span class="tunnel-error" x-show="tc.error" x-text="tc.error"></span>
+              </td>
+              <td x-text="formatBytes(tc.bytes_in || 0) + ' / ' + formatBytes(tc.bytes_out || 0)"></td>
+              <td class="col-action" x-show="canWrite()">
+                <button type="button" class="btn-icon-danger" @click="stopTunnelClient(tc.id)" title="Stop HTTP tunnel client">🗑</button>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-empty" x-show="tunnelClients.length === 0">No HTTP tunnel clients running</div>
+  </dialog>
+
+</div><!-- /app-layout -->
+
+<script src="/static/app.js"></script>
+</body>
+</html>

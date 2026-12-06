@@ -1,0 +1,55 @@
+# Burrow Configuration File
+#
+# Use with: burrow server --config server.yaml
+#        or: burrow agent --config agent.yaml
+#
+# Server and agent use separate flat YAML files (no top-level server:/agent: wrapper).
+# Priority: CLI flags > config file > defaults.
+
+# --- Server configuration (save as server.yaml) ---
+# listen: "0.0.0.0:11601"     # Listen address for agent connections
+# transport: "raw"            # Transport: raw, ws, dns, icmp, http, grpc, quic
+# no_tls: false               # Set true to disable TLS
+# cert: ""                    # Path to TLS certificate PEM (overrides auto-generated)
+# key: ""                     # Path to TLS private key PEM
+# tui: false                  # Enable interactive TUI dashboard
+# webui: "127.0.0.1:9099"     # Enable WebUI on this address
+# mcp_api: false              # Enable REST API for MCP integration
+# api_token: ""               # API auth token (auto-generated if empty)
+# log_file: ""                # Write server logs to file (required when daemon: true)
+# daemon: false               # Run as background daemon
+# mtls: false                 # Require mTLS client certificates from server startup
+# http_path: ""               # Custom URL path/prefix for ws/http listeners (e.g. "/api/v1/stream")
+# auto_bind:
+#   - transport: "raw"
+#     action: "socks5"
+#     listen: "127.0.0.1:1080"
+#   - transport: "ws"
+#     action: "tun"
+#     routes_from_agent: true
+
+# --- Agent configuration (save as agent.yaml) ---
+# connect: "10.0.0.1:11601"   # Required (unless stdio: true): server address to connect to
+# transport: "raw"            # raw, ws, dns, doh, icmp, http, grpc, quic (comma-separated for fallback)
+# fp: ""                      # Expected server TLS fingerprint (SHA256)
+# no_tls: false               # Set true to connect without TLS
+# client_cert: ""             # Path to PEM client certificate for mTLS
+# client_key: ""              # Path to PEM client private key for mTLS
+# ca_cert: ""                 # Path to PEM CA certificate for verifying server TLS
+# max_retries: 0              # Max reconnection attempts (0 = infinite)
+# beacon: ""                  # Beacon interval (e.g. "30s", "2m"). Empty = persistent
+# kill_date: ""               # Stop agent after this time (RFC3339)
+# schedule: ""                # Only connect during these hours (e.g. "08:00-18:00")
+# stdio: false                # Use stdin/stdout as transport (SSH ProxyCommand)
+# proxy_url: ""               # HTTP/HTTPS proxy URL for outbound connections
+# proxy_user: ""              # Proxy username (DOMAIN\user for NTLM)
+# proxy_pass: ""              # Proxy password
+# proxy_ntlm: false           # Use NTLM authentication with the proxy
+# upgrade_pub_key: ""         # Path to Ed25519 public key PEM for verifying binary upgrades
+# auth_token: ""              # Base64 token for non-TLS challenge-response auth
+# host_header: ""             # Custom HTTP Host header / gRPC authority
+# sni: ""                     # Custom TLS ServerName (SNI)
+# http_path: ""               # Custom URL path/prefix for ws/http transports
+# headers:                    # Extra HTTP headers / gRPC metadata
+#   X-Custom: "value"
+# poll_jitter: 0              # Polling interval jitter percentage (0-100) for dns/doh/http

@@ -1,0 +1,16 @@
+[Unit]
+Description=Burrow Pivot Server
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/burrow/server.yaml
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/burrow server --config /etc/burrow/server.yaml
+Restart=on-failure
+RestartSec=5
+UMask=0077
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
