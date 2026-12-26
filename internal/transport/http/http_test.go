@@ -1,11 +1,14 @@
 package http_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -375,8 +378,9 @@ func TestHTTPTransportLargeTransfer(t *testing.T) {
 
 	srvConn := <-acceptDone
 
-	// Send 64KB of data in chunks.
-	data := make([]byte, 64*1024)
+	// A single Write larger than the per-request body limit must be split by the
+	// client without changing net.Conn write semantics.
+	data := make([]byte, 2*(64<<10)+1)
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
@@ -384,30 +388,20 @@ func TestHTTPTransportLargeTransfer(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(1)
 	var readErr error
-	var received []byte
+	received := make([]byte, len(data))
 
 	go func() {
 		defer wg.Done()
-		received, readErr = io.ReadAll(srvConn)
+		_, readErr = io.ReadFull(srvConn, received)
 	}()
 
-	// Write in chunks to simulate realistic traffic.
-	chunkSize := 4096
-	for off := 0; off < len(data); off += chunkSize {
-		end := off + chunkSize
-		if end > len(data) {
-			end = len(data)
-		}
-		_, err := clientConn.Write(data[off:end])
-		if err != nil {
-			t.Fatalf("write chunk at offset %d: %v", off, err)
-		}
+	n, err := clientConn.Write(data)
+	if err != nil {
+		t.Fatalf("write: %v", err)
 	}
-	// Small delay to let in-flight data drain through the HTTP transport
-	// before closing the client side (HTTP transport buffers internally).
-	time.Sleep(100 * time.Millisecond)
-	clientConn.Close()
-
+	if n != len(data) {
+		t.Fatalf("wrote %d bytes, want %d", n, len(data))
+	}
 	wg.Wait()
 	if readErr != nil {
 		t.Fatalf("read: %v", readErr)
@@ -416,7 +410,126 @@ func TestHTTPTransportLargeTransfer(t *testing.T) {
 		t.Fatalf("received %d bytes, want %d", len(received), len(data))
 	}
 
+	clientConn.Close()
 	srvConn.Close()
+}
+
+func TestHTTPTransportResourceLimits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	srvTr := httptransport.NewHTTPTransport()
+	if err := srvTr.Listen(ctx, "127.0.0.1:0", nil); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer srvTr.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	baseURL := "http://" + srvTr.Addr() + "/t/"
+	streamIDs := make([]string, 0, 8)
+	for i := 0; i < 8; i++ {
+		resp, err := client.Post(baseURL+"connect", "application/octet-stream", nil)
+		if err != nil {
+			t.Fatalf("connect %d: %v", i, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("connect %d status = %d, want %d", i, resp.StatusCode, http.StatusOK)
+		}
+		var connected struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&connected); err != nil {
+			resp.Body.Close()
+			t.Fatalf("decode connect %d: %v", i, err)
+		}
+		resp.Body.Close()
+		streamIDs = append(streamIDs, connected.ID)
+	}
+
+	resp, err := client.Post(baseURL+"connect", "application/octet-stream", nil)
+	if err != nil {
+		t.Fatalf("over-limit connect: %v", err)
+	}
+	if resp.StatusCode != http.StatusTooManyRequests {
+		resp.Body.Close()
+		t.Fatalf("over-limit connect status = %d, want %d", resp.StatusCode, http.StatusTooManyRequests)
+	}
+	resp.Body.Close()
+
+	dataURL := baseURL + "data?s=" + streamIDs[0]
+	oversized := bytes.Repeat([]byte("x"), (64<<10)+1)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, dataURL, io.NopCloser(bytes.NewReader(oversized)))
+	if err != nil {
+		t.Fatalf("new chunked request: %v", err)
+	}
+	req.ContentLength = -1
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatalf("chunked oversized post: %v", err)
+	}
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		resp.Body.Close()
+		t.Fatalf("oversized post status = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+	}
+	resp.Body.Close()
+
+	valid := []byte("bounded payload")
+	resp, err = client.Post(dataURL, "application/octet-stream", bytes.NewReader(valid))
+	if err != nil {
+		t.Fatalf("valid post: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("valid post status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	resp.Body.Close()
+
+	srvConn, err := srvTr.Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	defer srvConn.Close()
+	if err := srvConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	got := make([]byte, len(valid))
+	if _, err := io.ReadFull(srvConn, got); err != nil {
+		t.Fatalf("read valid payload: %v", err)
+	}
+	if !bytes.Equal(got, valid) {
+		t.Fatalf("payload = %q, want %q", got, valid)
+	}
+
+	for _, streamID := range streamIDs {
+		closeResp, closeErr := client.Post(baseURL+"close?s="+streamID, "application/octet-stream", nil)
+		if closeErr != nil {
+			t.Fatalf("close stream %s: %v", streamID, closeErr)
+		}
+		closeResp.Body.Close()
+	}
+
+	resp, err = client.Post(baseURL+"connect", "application/octet-stream", nil)
+	if err != nil {
+		t.Fatalf("connect after close: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("connect after close status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	var replacement struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&replacement); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode connect after close: %v", err)
+	}
+	resp.Body.Close()
+	closeResp, err := client.Post(baseURL+"close?s="+replacement.ID, "application/octet-stream", nil)
+	if err != nil {
+		t.Fatalf("close replacement stream: %v", err)
+	}
+	closeResp.Body.Close()
 }
 
 func TestHTTPTransportRegistered(t *testing.T) {

@@ -13,6 +13,8 @@ type AutoBindRule struct {
 	Transport      string `yaml:"transport"`
 	Action         string `yaml:"action"`
 	Listen         string `yaml:"listen"`
+	Username       string `yaml:"username"`
+	Password       string `yaml:"password"`
 	RoutesFromAgent bool  `yaml:"routes_from_agent"`
 }
 

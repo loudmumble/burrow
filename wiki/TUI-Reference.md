@@ -34,7 +34,7 @@ The first thing you see. Shows all connected agent sessions.
 | `Ctrl+T` | Toggle TUN (prompts for route CIDR / stops if active) |
 | `Ctrl+A` | Toggle TAP (prompts for IP CIDR / stops if active) |
 | `Ctrl+S` | Toggle SOCKS5 proxy on `127.0.0.1:1080+(N%20)` |
-| `Ctrl+R` | Toggle reverse SOCKS5 on agent `0.0.0.0:1080+(N%20)` |
+| `Ctrl+R` | Toggle reverse SOCKS5 on agent `127.0.0.1:1080+(N%20)` |
 | `t` | Add tunnel for hovered session |
 | `r` | Add route for hovered session |
 | `x` | Execute command on hovered session |

@@ -126,7 +126,7 @@ key: ""                    # Path to TLS private key PEM
 tui: false                 # Enable interactive TUI dashboard
 webui: "0.0.0.0:9099"     # Enable WebUI on this address
 mcp_api: false             # Enable REST API for MCP integration
-api_token: ""              # API auth token (auto-generated if empty)
+api_token: ""              # API auth token (generated only for interactive startup)
 log_file: ""               # Write server logs to file
 daemon: false              # Run as background daemon
 auto_bind:                 # Auto-start services when an agent connects
@@ -188,7 +188,7 @@ On startup, the server generates a self-signed Ed25519 TLS certificate and print
 | `--tui` | | Launch interactive TUI dashboard |
 | `--webui` | `127.0.0.1:9099` | Enable WebUI dashboard (optional `HOST:PORT` override) |
 | `--mcp-api` | | Enable REST API for MCP integration |
-| `--api-token` | | API authentication token (auto-generated if empty) |
+| `--api-token` | | API authentication token (auto-generated only for interactive startup) |
 | `--operators-file` | | Path to YAML/JSON multi-operator RBAC file (`admin`, `operator`, `viewer`) |
 | `--log-file` | | Write server logs to file |
 | `--daemon` | | Run as background daemon (requires `--log-file`) |
@@ -835,7 +835,7 @@ burrow tunnel remote --listen 127.0.0.1:3306 --remote db.internal:3306
 
 Reverse tunnel with automatic reconnection. The agent side connects out to a controller address, and the controller forwards connections to a local target. Useful when the target can't accept inbound connections.
 
-Uses exponential backoff for reconnection and sends keepalive heartbeats to detect dead connections.
+The control channel requires TLS 1.2 or newer with mutual authentication before yamux starts. The controller verifies that the connector certificate chains to `--client-ca` and exactly matches `--client-fp`; the connector presents that certificate and pins the controller's full `--fp` SHA-256 fingerprint. Uses exponential backoff for reconnection and sends keepalive heartbeats to detect dead connections.
 
 **Flags:**
 
@@ -844,17 +844,26 @@ Uses exponential backoff for reconnection and sends keepalive heartbeats to dete
 | `--connect, -c` | `0.0.0.0:8443` | Controller address to connect to (agent side) |
 | `--remote, -r` | `127.0.0.1:22` | Local target to forward connections to (agent side) |
 | `--listen, -l` | | Controller control-plane listen address (enables controller mode) |
-| `--expose, -e` | | Controller exposed port forwarded into the agent's `--remote` target |
+| `--expose` | | Controller exposed port forwarded into the agent's `--remote` target |
 | `--max-retries` | `10` | Max reconnection attempts before giving up |
+| `--cert` / `--key` | | Controller PEM server certificate and private key |
+| `--client-ca` | | Controller PEM CA used to verify connector certificates |
+| `--client-fp` | | Controller's full SHA-256 pin for the expected connector certificate |
+| `--client-cert` / `--client-key` | | Connector PEM certificate and private key |
+| `--fp, -f` | | Connector's full SHA-256 pin for the controller certificate |
 
 **Examples:**
 
 ```bash
-# Reverse tunnel for SSH access
-burrow tunnel reverse -c attacker.com:8443 -r 127.0.0.1:22
+# Controller: trust the connector CA and pin the expected connector certificate
+burrow tunnel reverse -l 0.0.0.0:8443 --expose 127.0.0.1:2222 \
+  --cert server.pem --key server-key.pem --client-ca ca.pem \
+  --client-fp FULL_CONNECTOR_SHA256_FINGERPRINT
 
-# Reverse tunnel for RDP with retry limit
-burrow tunnel reverse -c 10.0.0.1:8443 -r 127.0.0.1:3389 --max-retries 20
+# Connector: present the CA-signed certificate and pin the controller certificate
+burrow tunnel reverse -c controller.example.com:8443 -r 127.0.0.1:22 \
+  --client-cert agent.pem --client-key agent-key.pem \
+  --fp FULL_CONTROLLER_SHA256_FINGERPRINT
 ```
 
 **Expected output:**
@@ -1094,12 +1103,19 @@ sudo burrow session hosts session-abc123 --subnet 10.0.0.0/24 --token <api-token
 
 Run the server as a background daemon. Forks a child process and detaches. Writes a PID file to `~/.burrow/burrow.pid`. Useful for persistent deployments.
 
-> **`--log-file` is required** when using `--daemon`. The daemon can't write to stderr after detaching.
+> **`--log-file` and an explicit `api_token` are required** when a daemon enables the management API. Store the token in a protected server config; credentials are never written to server logs.
 
 **Example:**
 
+```yaml
+# /etc/burrow/server.yaml (protect this file with mode 0600)
+api_token: "replace-with-a-strong-random-token"
+log_file: "/var/log/burrow.log"
+daemon: true
+```
+
 ```bash
-burrow server --daemon --log-file /var/log/burrow.log
+burrow server --config /etc/burrow/server.yaml
 ```
 
 A systemd unit file is provided at `contrib/burrow-server.service`.
@@ -1526,7 +1542,7 @@ proxychains ssh user@172.16.0.10
 
 ## WebUI Dashboard
 
-Enabled with `--webui` on the server (default `127.0.0.1:9099`, or `--webui=HOST:PORT` for a custom bind address). The server defaults to HTTPS with a self-signed certificate and prints the WebUI URL and API token on startup.
+Enabled with `--webui` on the server (default `127.0.0.1:9099`, or `--webui=HOST:PORT` for a custom bind address). The server defaults to HTTPS with a self-signed certificate. Startup logs print the WebUI URL without credentials; an auto-generated token is displayed once only on an interactive terminal. Daemon and other non-interactive launches must configure `api_token` explicitly.
 
 Built with self-hosted Alpine.js and Pico CSS (zero external CDN requests). Provides live session management, tunnel/relay creation, routes, topology map, host notes, tunnel profiles, subnet discovery, session labels/locks, team shared notes, and auth token rotation. `GET /api/events` streams live updates via SSE.
 

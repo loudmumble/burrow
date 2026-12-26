@@ -125,6 +125,9 @@ const (
 	MsgSOCKS5Stop           MessageType = 0x93
 	MsgSOCKS5StartAck       MessageType = 0x94
 	MsgSOCKS5StopAck        MessageType = 0x95
+	// MsgSOCKS5StartAuth cannot be mistaken by older agents for an
+	// unauthenticated start request; unsupported agents ignore it safely.
+	MsgSOCKS5StartAuth MessageType = 0x96
 
 	MsgError MessageType = 0xFF
 )
@@ -206,6 +209,8 @@ func (m MessageType) String() string {
 		return "SOCKS5StartAck"
 	case MsgSOCKS5StopAck:
 		return "SOCKS5StopAck"
+	case MsgSOCKS5StartAuth:
+		return "SOCKS5StartAuth"
 	case MsgError:
 		return "Error"
 	default:
@@ -1163,6 +1168,8 @@ type SOCKS5StartPayload struct {
 	SessionID string `json:"session_id"`
 	ListenAddr string `json:"listen_addr"`
 	RequestID string `json:"request_id"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
 }
 
 type SOCKS5StartAckPayload struct {
@@ -1189,9 +1196,19 @@ func EncodeSOCKS5Start(p *SOCKS5StartPayload) (*Message, error) {
 	return &Message{Type: MsgSOCKS5Start, Payload: data}, nil
 }
 
+// EncodeSOCKS5StartAuth encodes an authenticated listener request using a
+// distinct message type so older agents cannot silently discard credentials.
+func EncodeSOCKS5StartAuth(p *SOCKS5StartPayload) (*Message, error) {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("marshal authenticated socks5 start: %w", err)
+	}
+	return &Message{Type: MsgSOCKS5StartAuth, Payload: data}, nil
+}
+
 func DecodeSOCKS5Start(msg *Message) (*SOCKS5StartPayload, error) {
-	if msg.Type != MsgSOCKS5Start {
-		return nil, fmt.Errorf("%w: got %s, want SOCKS5Start", ErrTypeMismatch, msg.Type)
+	if msg.Type != MsgSOCKS5Start && msg.Type != MsgSOCKS5StartAuth {
+		return nil, fmt.Errorf("%w: got %s, want SOCKS5Start or SOCKS5StartAuth", ErrTypeMismatch, msg.Type)
 	}
 	var p SOCKS5StartPayload
 	if err := json.Unmarshal(msg.Payload, &p); err != nil {

@@ -311,6 +311,33 @@ func TestHandshakeAckRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAuthenticatedSOCKS5StartRoundTrip(t *testing.T) {
+	original := &SOCKS5StartPayload{
+		SessionID:  "sess-abc-123",
+		ListenAddr: "0.0.0.0:1080",
+		Username:   "operator",
+		Password:   "secret",
+	}
+
+	msg, err := EncodeSOCKS5StartAuth(original)
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5StartAuth: %v", err)
+	}
+	if msg.Type != MsgSOCKS5StartAuth {
+		t.Fatalf("Type = %s, want SOCKS5StartAuth", msg.Type)
+	}
+	decoded, err := DecodeSOCKS5Start(msg)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5Start: %v", err)
+	}
+	if decoded.SessionID != original.SessionID || decoded.ListenAddr != original.ListenAddr {
+		t.Fatalf("decoded listener identity = %#v, want %#v", decoded, original)
+	}
+	if decoded.Username != original.Username || decoded.Password != original.Password {
+		t.Fatalf("decoded credentials = %q/%q, want original credentials", decoded.Username, decoded.Password)
+	}
+}
+
 // --- TunnelRequest ---
 
 func TestTunnelRequestRoundTrip(t *testing.T) {
