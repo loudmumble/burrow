@@ -2,11 +2,31 @@ package tunnel
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/loudmumble/burrow/internal/certgen"
 )
+
+func reverseTLSCredentials(t *testing.T) (tls.Certificate, *certgen.CABundle, tls.Certificate) {
+	t.Helper()
+	serverCert, err := certgen.GenerateSelfSigned("Burrow Reverse Controller", time.Hour)
+	if err != nil {
+		t.Fatalf("generate controller certificate: %v", err)
+	}
+	clientCA, err := certgen.GenerateCA("Burrow Reverse Client CA", time.Hour)
+	if err != nil {
+		t.Fatalf("generate client CA: %v", err)
+	}
+	clientCert, _, _, err := certgen.SignAgentCert(clientCA, time.Hour)
+	if err != nil {
+		t.Fatalf("generate client certificate: %v", err)
+	}
+	return serverCert, clientCA, clientCert
+}
 
 func startEchoServer(t *testing.T) string {
 	t.Helper()
@@ -212,14 +232,76 @@ func TestBackoffDelay(t *testing.T) {
 	}
 }
 
+func TestReverseControllerRequiresMutualTLS(t *testing.T) {
+	ctrl := NewReverseController("127.0.0.1:0", "127.0.0.1:0")
+	if err := ctrl.StartWithContext(context.Background()); err == nil {
+		ctrl.Stop()
+		t.Fatal("controller started without mutual TLS credentials")
+	}
+}
+
+func TestReverseControllerRejectsUnexpectedClientIdentity(t *testing.T) {
+	serverCert, clientCA, _ := reverseTLSCredentials(t)
+	expectedClient, _, _, err := certgen.SignAgentCert(clientCA, time.Hour)
+	if err != nil {
+		t.Fatalf("generate expected client certificate: %v", err)
+	}
+	ctrl := NewReverseControllerWithTLS(
+		"127.0.0.1:0",
+		"127.0.0.1:0",
+		serverCert,
+		clientCA.Pool(),
+		certgen.Fingerprint(expectedClient.Leaf),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := ctrl.StartWithContext(ctx); err != nil {
+		t.Fatalf("StartWithContext controller: %v", err)
+	}
+	defer ctrl.Stop()
+
+	unexpectedCert, _, _, err := certgen.SignAgentCert(clientCA, time.Hour)
+	if err != nil {
+		t.Fatalf("generate unexpected client certificate: %v", err)
+	}
+	cfg := DefaultReverseConfig()
+	cfg.AgentAddr = ctrl.ControlListenAddr()
+	cfg.TLSCertificate = unexpectedCert
+	cfg.ControllerFingerprint = certgen.Fingerprint(serverCert.Leaf)
+	rt := NewReverseTunnelWithConfig(cfg)
+	tlsConfig, err := rt.controllerTLSConfig()
+	if err != nil {
+		t.Fatalf("controllerTLSConfig: %v", err)
+	}
+	conn, err := rt.dialController(ctx, tlsConfig)
+	if err == nil {
+		conn.Close()
+		t.Fatal("controller accepted a trusted certificate with the wrong pinned identity")
+	}
+
+	ctrl.mu.Lock()
+	sess := ctrl.activeSes
+	ctrl.mu.Unlock()
+	if sess != nil {
+		t.Fatal("unexpected client identity installed an active yamux session")
+	}
+}
+
 func TestReverseTunnelConnectOutboundYamux(t *testing.T) {
 	echoAddr := startEchoServer(t)
+	serverCert, clientCA, clientCert := reverseTLSCredentials(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	// Controller side: accepts outbound yamux connection and exposes a local port.
-	ctrl := NewReverseController("127.0.0.1:0", "127.0.0.1:0")
+	ctrl := NewReverseControllerWithTLS(
+		"127.0.0.1:0",
+		"127.0.0.1:0",
+		serverCert,
+		clientCA.Pool(),
+		certgen.Fingerprint(clientCert.Leaf),
+	)
 	if err := ctrl.StartWithContext(ctx); err != nil {
 		t.Fatalf("StartWithContext controller: %v", err)
 	}
@@ -230,6 +312,8 @@ func TestReverseTunnelConnectOutboundYamux(t *testing.T) {
 	cfg.AgentAddr = ctrl.ControlListenAddr()
 	cfg.LocalTarget = echoAddr
 	cfg.MaxRetries = 2
+	cfg.TLSCertificate = clientCert
+	cfg.ControllerFingerprint = certgen.Fingerprint(serverCert.Leaf)
 	rt := NewReverseTunnelWithConfig(cfg)
 
 	go func() {
