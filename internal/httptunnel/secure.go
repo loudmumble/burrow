@@ -19,6 +19,8 @@ import (
 // Differences from basic mode:
 //   - AES-256-GCM encryption (not XOR)
 //   - Commands encoded in cookies (not query params)
+//   - Server-bound client sequences reject replayed commands
+//   - Command authentication covers the exact HTTP request body
 //   - Responses wrapped in HTML (always 200 OK)
 //   - No signaturable ?cmd=, ?sid=, ?target= query strings
 
@@ -49,15 +51,33 @@ const (
 
 // SecureCommand is the JSON structure encrypted inside the cookie.
 type SecureCommand struct {
-	Action int    `json:"a"`
-	Target string `json:"t,omitempty"`
-	SID    string `json:"s,omitempty"`
+	Action   int    `json:"a"`
+	Target   string `json:"t,omitempty"`
+	SID      string `json:"s,omitempty"`
+	ClientID string `json:"c,omitempty"`
+	ServerID string `json:"i,omitempty"`
+	Sequence uint64 `json:"q,omitempty"`
+}
+
+// secureHandshakeResponse identifies the current server instance. Commands
+// from an earlier server instance cannot be replayed after a restart.
+type secureHandshakeResponse struct {
+	ServerID string `json:"i"`
 }
 
 // SecureKeys holds the derived key material for the secure tunnel.
 type SecureKeys struct {
 	EncKey     []byte // 32 bytes, AES-256-GCM
 	CookieName string // derived cookie name
+}
+
+// generateSecureID returns a random protocol-session identifier.
+func generateSecureID() (string, error) {
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return "", fmt.Errorf("crypto/rand failed: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(id), nil
 }
 
 // DeriveSecureKeys derives AES-256-GCM key material from a pre-shared key using HKDF-SHA256.
@@ -94,9 +114,9 @@ func DeriveSecureKeys(psk []byte) (*SecureKeys, error) {
 	}, nil
 }
 
-// SecureEncrypt encrypts plaintext with AES-256-GCM.
+// secureEncrypt encrypts plaintext with AES-256-GCM and authenticates aad.
 // Returns: nonce(12) || ciphertext || tag(16)
-func SecureEncrypt(plaintext, key []byte) ([]byte, error) {
+func secureEncrypt(plaintext, key, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -111,13 +131,18 @@ func SecureEncrypt(plaintext, key []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	ciphertext := gcm.Seal(nonce, nonce, plaintext, nil)
+	ciphertext := gcm.Seal(nonce, nonce, plaintext, aad)
 	return ciphertext, nil
 }
 
-// SecureDecrypt decrypts AES-256-GCM ciphertext.
+// SecureEncrypt encrypts plaintext with AES-256-GCM.
+func SecureEncrypt(plaintext, key []byte) ([]byte, error) {
+	return secureEncrypt(plaintext, key, nil)
+}
+
+// secureDecrypt decrypts AES-256-GCM ciphertext and authenticates aad.
 // Expects: nonce(12) || ciphertext || tag(16)
-func SecureDecrypt(data, key []byte) ([]byte, error) {
+func secureDecrypt(data, key, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -134,16 +159,27 @@ func SecureDecrypt(data, key []byte) ([]byte, error) {
 	nonce := data[:gcm.NonceSize()]
 	ciphertext := data[gcm.NonceSize():]
 
-	return gcm.Open(nil, nonce, ciphertext, nil)
+	return gcm.Open(nil, nonce, ciphertext, aad)
+}
+
+// SecureDecrypt decrypts AES-256-GCM ciphertext.
+func SecureDecrypt(data, key []byte) ([]byte, error) {
+	return secureDecrypt(data, key, nil)
 }
 
 // EncodeSecureCommand encrypts a command and returns a base64 cookie value.
 func EncodeSecureCommand(cmd SecureCommand, key []byte) (string, error) {
+	return EncodeSecureCommandWithBody(cmd, key, nil)
+}
+
+// EncodeSecureCommandWithBody encrypts a command and authenticates the exact
+// HTTP request body so a command cannot be paired with another payload.
+func EncodeSecureCommandWithBody(cmd SecureCommand, key, body []byte) (string, error) {
 	jsonData, err := json.Marshal(cmd)
 	if err != nil {
 		return "", err
 	}
-	encrypted, err := SecureEncrypt(jsonData, key)
+	encrypted, err := secureEncrypt(jsonData, key, body)
 	if err != nil {
 		return "", err
 	}
@@ -152,12 +188,18 @@ func EncodeSecureCommand(cmd SecureCommand, key []byte) (string, error) {
 
 // DecodeSecureCommand decrypts a base64 cookie value into a command.
 func DecodeSecureCommand(cookieValue string, key []byte) (SecureCommand, error) {
+	return DecodeSecureCommandWithBody(cookieValue, key, nil)
+}
+
+// DecodeSecureCommandWithBody decrypts a command only when the authenticated
+// HTTP request body is byte-for-byte identical to the body used by the client.
+func DecodeSecureCommandWithBody(cookieValue string, key, body []byte) (SecureCommand, error) {
 	var cmd SecureCommand
 	data, err := base64.RawURLEncoding.DecodeString(cookieValue)
 	if err != nil {
 		return cmd, fmt.Errorf("base64 decode: %w", err)
 	}
-	jsonData, err := SecureDecrypt(data, key)
+	jsonData, err := secureDecrypt(data, key, body)
 	if err != nil {
 		return cmd, fmt.Errorf("decrypt: %w", err)
 	}

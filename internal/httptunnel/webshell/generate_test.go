@@ -186,6 +186,26 @@ func TestGenerateAllFormatsNonEmpty(t *testing.T) {
 	}
 }
 
+func TestGenerateSecureAntiReplayProtocol(t *testing.T) {
+	checks := map[Format][]string{
+		FormatPHP:  {"function acceptCmd", "hash_equals($serverID", "openssl_decrypt($ct, 'aes-256-gcm', $k, OPENSSL_RAW_DATA, $iv, $tag, $aad)"},
+		FormatASPX: {"static bool AcceptCmd", "serverId != _serverId", "aes.Decrypt(iv, ct, tag, pt, aad)"},
+		FormatJSP:  {"static boolean acceptCmd", "SERVER_ID.equals(serverId)", "c.updateAAD(aad)"},
+	}
+
+	for format, required := range checks {
+		out, err := Generate(Config{Format: format, Key: testKey, Secure: true})
+		if err != nil {
+			t.Fatalf("Generate secure %s: %v", format, err)
+		}
+		for _, marker := range required {
+			if !strings.Contains(out, marker) {
+				t.Errorf("secure %s output missing anti-replay marker %q", format, marker)
+			}
+		}
+	}
+}
+
 func TestGenerateNoPlaceholdersRemain(t *testing.T) {
 	for _, f := range ValidFormats() {
 		out, err := Generate(Config{Format: f, Key: testKey})
