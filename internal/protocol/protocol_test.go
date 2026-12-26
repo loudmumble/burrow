@@ -179,6 +179,41 @@ func TestMultipleMessagesOnStream(t *testing.T) {
 	}
 }
 
+func TestSOCKS5StartRequestIDRoundTrip(t *testing.T) {
+	const requestID = "0123456789abcdef0123456789abcdef"
+	startMsg, err := EncodeSOCKS5Start(&SOCKS5StartPayload{
+		SessionID:  "session-1",
+		ListenAddr: "0.0.0.0:1080",
+		RequestID:  requestID,
+	})
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5Start: %v", err)
+	}
+	start, err := DecodeSOCKS5Start(startMsg)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5Start: %v", err)
+	}
+	if start.RequestID != requestID {
+		t.Fatalf("start RequestID = %q, want %q", start.RequestID, requestID)
+	}
+
+	ackMsg, err := EncodeSOCKS5StartAck(&SOCKS5StartAckPayload{
+		SessionID:  start.SessionID,
+		ListenAddr: "0.0.0.0:1080",
+		RequestID:  start.RequestID,
+	})
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5StartAck: %v", err)
+	}
+	ack, err := DecodeSOCKS5StartAck(ackMsg)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5StartAck: %v", err)
+	}
+	if ack.RequestID != requestID {
+		t.Fatalf("ack RequestID = %q, want %q", ack.RequestID, requestID)
+	}
+}
+
 // --- Handshake ---
 
 func TestHandshakeRoundTrip(t *testing.T) {

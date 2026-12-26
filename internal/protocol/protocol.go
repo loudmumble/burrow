@@ -1162,11 +1162,13 @@ func ReadRawPacket(r io.Reader) ([]byte, error) {
 type SOCKS5StartPayload struct {
 	SessionID string `json:"session_id"`
 	ListenAddr string `json:"listen_addr"`
+	RequestID string `json:"request_id"`
 }
 
 type SOCKS5StartAckPayload struct {
 	SessionID string `json:"session_id"`
 	ListenAddr string `json:"listen_addr"`
+	RequestID string `json:"request_id"`
 	Error      string `json:"error,omitempty"`
 }
 

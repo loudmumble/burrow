@@ -975,12 +975,18 @@ func serverCommandLoop(ctrl net.Conn, mgr *session.Manager, sessionID string) er
 					fmt.Fprintf(serverErrLog, "[!] Bad SOCKS5 start ack: %v\n", err)
 					continue
 				}
-				if ack.Error != "" {
-					fmt.Fprintf(serverErrLog, "[!] Agent SOCKS5 start failed: %s\n", ack.Error)
-					mgr.HandleSOCKS5Ack(sessionID, ack.Error, "")
+				ackErr := ack.Error
+				if ackErr == "" && ack.ListenAddr == "" {
+					ackErr = "agent returned an empty reverse SOCKS5 listen address"
+				}
+				if !mgr.HandleSOCKS5Ack(sessionID, ack.RequestID, ackErr, ack.ListenAddr) {
+					fmt.Fprintf(serverErrLog, "[!] Rejected unsolicited or stale SOCKS5 start ack for session %s\n", sessionID)
+					continue
+				}
+				if ackErr != "" {
+					fmt.Fprintf(serverErrLog, "[!] Agent SOCKS5 start failed: %s\n", ackErr)
 				} else {
 					fmt.Fprintf(serverLog, "[*] Agent SOCKS5 proxy active on %s\n", ack.ListenAddr)
-					mgr.HandleSOCKS5Ack(sessionID, "", ack.ListenAddr)
 				}
 			case protocol.MsgSOCKS5StopAck:
 				ack, err := protocol.DecodeSOCKS5StopAck(msg)
@@ -1252,6 +1258,11 @@ func handleReverseSOCKS5Stream(stream net.Conn, mgr *session.Manager, sessionID 
 		return
 	}
 	target := string(addrBuf)
+	if !mgr.IsReverseSOCKS5Active(sessionID) {
+		fmt.Fprintf(serverErrLog, "[!] Reverse SOCKS5 TCP rejected: authorization ended before dial on session %s\n", sessionID)
+		_, _ = stream.Write([]byte{0x00})
+		return
+	}
 
 	// Prefer tcp4 unless target is an IPv6 literal.
 	network := "tcp4"
@@ -1339,6 +1350,11 @@ func handleReverseSOCKS5StreamUDP(stream net.Conn, mgr *session.Manager, session
 		if _, err := io.ReadFull(stream, payload); err != nil {
 			return
 		}
+	}
+	if !mgr.IsReverseSOCKS5Active(sessionID) {
+		fmt.Fprintf(serverErrLog, "[!] Reverse SOCKS5 UDP rejected: authorization ended before dial on session %s\n", sessionID)
+		_, _ = stream.Write([]byte{0x00, 0x00})
+		return
 	}
 
 	// Dial and relay UDP from the operator's network.

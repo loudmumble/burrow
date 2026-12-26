@@ -661,3 +661,52 @@ func TestInfoIdentity(t *testing.T) {
 		t.Errorf("expected host1|abcdef123456, got %s", i2.Identity())
 	}
 }
+
+func TestHandleSOCKS5AckRequiresMatchingRequest(t *testing.T) {
+	m := NewManager()
+	m.Add(&Info{ID: "s1", Active: true, CreatedAt: time.Now()})
+
+	if m.HandleSOCKS5Ack("s1", "forged-request", "", "127.0.0.1:1080") {
+		t.Fatal("unsolicited acknowledgement was accepted")
+	}
+	if m.IsReverseSOCKS5Active("s1") {
+		t.Fatal("unsolicited acknowledgement activated reverse SOCKS5")
+	}
+
+	ac := m.getConn("s1")
+	ready := make(chan error, 1)
+	ac.mu.Lock()
+	ac.socksReady = ready
+	ac.socksRequestID = "expected-request"
+	ac.mu.Unlock()
+
+	if m.HandleSOCKS5Ack("s1", "stale-request", "", "127.0.0.1:1080") {
+		t.Fatal("mismatched acknowledgement was accepted")
+	}
+	if m.IsReverseSOCKS5Active("s1") {
+		t.Fatal("mismatched acknowledgement activated reverse SOCKS5")
+	}
+	ac.mu.RLock()
+	pendingPreserved := ac.socksReady == ready && ac.socksRequestID == "expected-request"
+	ac.mu.RUnlock()
+	if !pendingPreserved {
+		t.Fatal("mismatched acknowledgement consumed the pending request")
+	}
+
+	if !m.HandleSOCKS5Ack("s1", "expected-request", "", "127.0.0.1:1080") {
+		t.Fatal("matching acknowledgement was rejected")
+	}
+	if readyErr := <-ready; readyErr != nil {
+		t.Fatalf("matching acknowledgement returned error: %v", readyErr)
+	}
+	if !m.IsReverseSOCKS5Active("s1") {
+		t.Fatal("matching acknowledgement did not activate reverse SOCKS5")
+	}
+
+	if m.HandleSOCKS5Ack("s1", "expected-request", "", "127.0.0.1:2080") {
+		t.Fatal("replayed acknowledgement was accepted")
+	}
+	if got := m.ReverseSOCKS5Addr("s1"); got != "127.0.0.1:1080" {
+		t.Fatalf("replayed acknowledgement changed address to %q", got)
+	}
+}

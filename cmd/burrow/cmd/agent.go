@@ -1368,6 +1368,7 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 				socksAck := &protocol.SOCKS5StartAckPayload{
 					SessionID:  socksPayload.SessionID,
 					ListenAddr: listenAddr,
+					RequestID:  socksPayload.RequestID,
 				}
 
 				// Build a full RFC-compliant SOCKS5 server using the proxy package.

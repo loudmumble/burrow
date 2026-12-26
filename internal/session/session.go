@@ -8,6 +8,7 @@ import (
 	"context"
 	crypto_ed25519 "crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
@@ -97,6 +98,7 @@ type AgentConn struct {
 	socksServer     *proxy.SOCKS5
 	socksCancel     context.CancelFunc
 	socksReady      chan error
+	socksRequestID  string
 	rsocksAddr      string // agent-side reverse SOCKS5 listen address, empty if not active
 	execResults           map[string]chan *protocol.ExecResponsePayload
 	downloadResults       map[string]chan *protocol.FileDownloadResponsePayload
@@ -2634,34 +2636,45 @@ func (m *Manager) SOCKS5Addr(sessionID string) string {
 	return ""
 }
 
-func (m *Manager) HandleSOCKS5Ack(sessionID, errStr, actualAddr string) {
+// HandleSOCKS5Ack consumes an acknowledgement only when it matches the current
+// operator-initiated request. It returns false for unsolicited or stale acks.
+func (m *Manager) HandleSOCKS5Ack(sessionID, requestID, errStr, actualAddr string) bool {
 	ac := m.getConn(sessionID)
 	if ac == nil {
-		return
+		return false
 	}
 	ac.mu.Lock()
 	ch := ac.socksReady
+	if ch == nil || requestID == "" || subtle.ConstantTimeCompare([]byte(requestID), []byte(ac.socksRequestID)) != 1 {
+		ac.mu.Unlock()
+		return false
+	}
 	ac.socksReady = nil
+	ac.socksRequestID = ""
+	var ackErr error
 	if errStr != "" {
 		ac.rsocksAddr = ""
-	} else if actualAddr != "" {
+		ackErr = fmt.Errorf("%s", errStr)
+	} else if actualAddr == "" {
+		ac.rsocksAddr = ""
+		ackErr = fmt.Errorf("agent returned an empty reverse SOCKS5 listen address")
+	} else {
 		ac.rsocksAddr = actualAddr
 	}
 	ac.mu.Unlock()
-	if ch == nil {
-		return
+	select {
+	case ch <- ackErr:
+	default:
 	}
-	if errStr != "" {
-		select {
-		case ch <- fmt.Errorf("%s", errStr):
-		default:
-		}
-	} else {
-		select {
-		case ch <- nil:
-		default:
-		}
+	return true
+}
+
+func newSOCKS5RequestID() (string, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", fmt.Errorf("generate reverse SOCKS5 request ID: %w", err)
 	}
+	return hex.EncodeToString(id[:]), nil
 }
 
 func (m *Manager) SendSOCKS5Start(sessionID, listenAddr string) error {
@@ -2672,29 +2685,47 @@ func (m *Manager) SendSOCKS5Start(sessionID, listenAddr string) error {
 	if ac.Ctrl == nil {
 		return fmt.Errorf("session %s has no control stream", sessionID)
 	}
+	requestID, err := newSOCKS5RequestID()
+	if err != nil {
+		return err
+	}
 	msg, err := protocol.EncodeSOCKS5Start(&protocol.SOCKS5StartPayload{
 		SessionID:  sessionID,
 		ListenAddr: listenAddr,
+		RequestID:  requestID,
 	})
 	if err != nil {
 		return fmt.Errorf("encode socks5 start: %w", err)
 	}
 
-	// Record pending authorization BEFORE sending so an immediate inbound
-	// reverse SOCKS5 stream is not dropped during startup.
+	// Record the pending authorization before sending, but do not mark reverse
+	// SOCKS5 active until a correlated success acknowledgement consumes it.
 	ready := make(chan error, 1)
 	ac.mu.Lock()
+	if ac.socksReady != nil {
+		ac.mu.Unlock()
+		return fmt.Errorf("reverse SOCKS5 start already pending on session %s", sessionID)
+	}
 	ac.socksReady = ready
-	ac.rsocksAddr = listenAddr
+	ac.socksRequestID = requestID
 	ac.mu.Unlock()
 
 	ac.writeMu.Lock()
+	ac.mu.RLock()
+	pending := ac.socksReady == ready && subtle.ConstantTimeCompare([]byte(requestID), []byte(ac.socksRequestID)) == 1
+	ac.mu.RUnlock()
+	if !pending {
+		ac.writeMu.Unlock()
+		return <-ready
+	}
 	err = ac.writeCtrlMsg(msg)
 	ac.writeMu.Unlock()
 	if err != nil {
 		ac.mu.Lock()
-		ac.socksReady = nil
-		ac.rsocksAddr = ""
+		if ac.socksReady == ready && subtle.ConstantTimeCompare([]byte(requestID), []byte(ac.socksRequestID)) == 1 {
+			ac.socksReady = nil
+			ac.socksRequestID = ""
+		}
 		ac.mu.Unlock()
 		return err
 	}
@@ -2702,20 +2733,28 @@ func (m *Manager) SendSOCKS5Start(sessionID, listenAddr string) error {
 	// Block until the agent confirms the listener is bound.
 	t := time.NewTimer(15 * time.Second)
 	defer t.Stop()
+	var readyErr error
 	select {
-	case readyErr := <-ready:
-		if readyErr == nil {
-			m.publishEvent(web.EventRsocks5Start, map[string]string{"id": sessionID, "addr": listenAddr})
-			m.auditLog(sessionID, "rsocks5_start", "addr="+listenAddr, true)
-		}
-		return readyErr
+	case readyErr = <-ready:
 	case <-t.C:
 		ac.mu.Lock()
-		ac.socksReady = nil
-		ac.rsocksAddr = ""
+		if ac.socksReady == ready && subtle.ConstantTimeCompare([]byte(requestID), []byte(ac.socksRequestID)) == 1 {
+			ac.socksReady = nil
+			ac.socksRequestID = ""
+			ac.rsocksAddr = ""
+			ac.mu.Unlock()
+			return fmt.Errorf("reverse SOCKS5 start timed out: agent did not respond in 15s")
+		}
 		ac.mu.Unlock()
-		return fmt.Errorf("reverse SOCKS5 start timed out: agent did not respond in 15s")
+		// A matching acknowledgement or stop consumed the request concurrently
+		// with the timer; wait for its buffered result.
+		readyErr = <-ready
 	}
+	if readyErr == nil {
+		m.publishEvent(web.EventRsocks5Start, map[string]string{"id": sessionID, "addr": listenAddr})
+		m.auditLog(sessionID, "rsocks5_start", "addr="+listenAddr, true)
+	}
+	return readyErr
 }
 
 func (m *Manager) SendSOCKS5Stop(sessionID string) error {
@@ -2740,8 +2779,17 @@ func (m *Manager) SendSOCKS5Stop(sessionID string) error {
 		// running the listener and the server must keep rsocksAddr set so the UI
 		// reflects the real state.
 		ac.mu.Lock()
+		ready := ac.socksReady
+		ac.socksReady = nil
+		ac.socksRequestID = ""
 		ac.rsocksAddr = ""
 		ac.mu.Unlock()
+		if ready != nil {
+			select {
+			case ready <- fmt.Errorf("reverse SOCKS5 start canceled by stop"):
+			default:
+			}
+		}
 		m.publishEvent(web.EventRsocks5Stop, map[string]string{"id": sessionID})
 		m.auditLog(sessionID, "rsocks5_stop", "session="+sessionID, true)
 	}
