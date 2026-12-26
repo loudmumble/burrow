@@ -1386,6 +1386,12 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 					delete(activeListeners, reverseSOCKS5Key)
 				}
 
+				socksAck := &protocol.SOCKS5StartAckPayload{
+					SessionID:  socksPayload.SessionID,
+					ListenAddr: listenAddr,
+					RequestID:  socksPayload.RequestID,
+				}
+
 				// Build a full RFC-compliant SOCKS5 server using the proxy package.
 				// TCP CONNECT is routed via NewReverseSessionDialer (0x05 stream prefix).
 				// UDP ASSOCIATE is routed via ReverseUDPRelayViaSession (0x07 stream prefix).
