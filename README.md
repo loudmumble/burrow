@@ -126,7 +126,7 @@ key: ""                    # Path to TLS private key PEM
 tui: false                 # Enable interactive TUI dashboard
 webui: "0.0.0.0:9099"     # Enable WebUI on this address
 mcp_api: false             # Enable REST API for MCP integration
-api_token: ""              # API auth token (auto-generated if empty)
+api_token: ""              # API auth token (generated only for interactive startup)
 log_file: ""               # Write server logs to file
 daemon: false              # Run as background daemon
 auto_bind:                 # Auto-start services when an agent connects
@@ -188,7 +188,7 @@ On startup, the server generates a self-signed Ed25519 TLS certificate and print
 | `--tui` | | Launch interactive TUI dashboard |
 | `--webui` | `127.0.0.1:9099` | Enable WebUI dashboard (optional `HOST:PORT` override) |
 | `--mcp-api` | | Enable REST API for MCP integration |
-| `--api-token` | | API authentication token (auto-generated if empty) |
+| `--api-token` | | API authentication token (auto-generated only for interactive startup) |
 | `--operators-file` | | Path to YAML/JSON multi-operator RBAC file (`admin`, `operator`, `viewer`) |
 | `--log-file` | | Write server logs to file |
 | `--daemon` | | Run as background daemon (requires `--log-file`) |
@@ -1094,12 +1094,19 @@ sudo burrow session hosts session-abc123 --subnet 10.0.0.0/24 --token <api-token
 
 Run the server as a background daemon. Forks a child process and detaches. Writes a PID file to `~/.burrow/burrow.pid`. Useful for persistent deployments.
 
-> **`--log-file` is required** when using `--daemon`. The daemon can't write to stderr after detaching.
+> **`--log-file` and an explicit `api_token` are required** when a daemon enables the management API. Store the token in a protected server config; credentials are never written to server logs.
 
 **Example:**
 
+```yaml
+# /etc/burrow/server.yaml (protect this file with mode 0600)
+api_token: "replace-with-a-strong-random-token"
+log_file: "/var/log/burrow.log"
+daemon: true
+```
+
 ```bash
-burrow server --daemon --log-file /var/log/burrow.log
+burrow server --config /etc/burrow/server.yaml
 ```
 
 A systemd unit file is provided at `contrib/burrow-server.service`.
@@ -1526,7 +1533,7 @@ proxychains ssh user@172.16.0.10
 
 ## WebUI Dashboard
 
-Enabled with `--webui` on the server (default `127.0.0.1:9099`, or `--webui=HOST:PORT` for a custom bind address). The server defaults to HTTPS with a self-signed certificate and prints the WebUI URL and API token on startup.
+Enabled with `--webui` on the server (default `127.0.0.1:9099`, or `--webui=HOST:PORT` for a custom bind address). The server defaults to HTTPS with a self-signed certificate. Startup logs print the WebUI URL without credentials; an auto-generated token is displayed once only on an interactive terminal. Daemon and other non-interactive launches must configure `api_token` explicitly.
 
 Built with self-hosted Alpine.js and Pico CSS (zero external CDN requests). Provides live session management, tunnel/relay creation, routes, topology map, host notes, tunnel profiles, subnet discovery, session labels/locks, team shared notes, and auth token rotation. `GET /api/events` streams live updates via SSE.
 
