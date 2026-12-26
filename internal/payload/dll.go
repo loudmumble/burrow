@@ -10,34 +10,29 @@ import (
 
 const (
 	dllConfigMagic  = "BRWD"
-	dllModeDownload = 0x01
 	dllModeEmbedded = 0x02
 )
 
 type dllConfig struct {
-	mode        byte
-	downloadURL string
-	embedData   []byte
+	mode      byte
+	embedData []byte
 }
 
 func generateDLL(cfg Config) ([]byte, error) {
+	if cfg.Embed == "" {
+		return nil, fmt.Errorf("--embed is required for DLL payloads; unverifiable download mode is disabled")
+	}
+
 	template, err := getDLLTemplate()
 	if err != nil {
 		return nil, fmt.Errorf("load DLL template: %w", err)
 	}
 
-	dc := dllConfig{}
-	if cfg.Embed != "" {
-		b64, err := loadEmbeddedBinary(cfg.Embed)
-		if err != nil {
-			return nil, err
-		}
-		dc.mode = dllModeEmbedded
-		dc.embedData = []byte(b64)
-	} else {
-		dc.mode = dllModeDownload
-		dc.downloadURL = downloadURL(cfg)
+	b64, err := loadEmbeddedBinary(cfg.Embed)
+	if err != nil {
+		return nil, err
 	}
+	dc := dllConfig{mode: dllModeEmbedded, embedData: []byte(b64)}
 
 	payload := append([]byte{}, template...)
 	configBlock := buildDLLConfig(dc)
@@ -51,14 +46,7 @@ func buildDLLConfig(dc dllConfig) []byte {
 	buf = append(buf, dllConfigMagic...)
 	buf = append(buf, dc.mode)
 
-	switch dc.mode {
-	case dllModeDownload:
-		urlBytes := []byte(dc.downloadURL)
-		lenBuf := make([]byte, 2)
-		binary.LittleEndian.PutUint16(lenBuf, uint16(len(urlBytes)))
-		buf = append(buf, lenBuf...)
-		buf = append(buf, urlBytes...)
-	case dllModeEmbedded:
+	if dc.mode == dllModeEmbedded {
 		lenBuf := make([]byte, 4)
 		binary.LittleEndian.PutUint32(lenBuf, uint32(len(dc.embedData)))
 		buf = append(buf, lenBuf...)
@@ -94,7 +82,7 @@ func getDLLTemplate() ([]byte, error) {
 	}
 
 	cmd := exec.Command(mingw, "-shared", "-s", "-O2", "-mwindows",
-		"-o", outFile, cFile, "-lurlmon", "-lkernel32")
+		"-o", outFile, cFile, "-lkernel32")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("compile DLL template: %w\n%s", err, string(out))
 	}
