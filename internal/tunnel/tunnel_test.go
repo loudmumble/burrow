@@ -275,8 +275,20 @@ func TestReverseControllerRejectsUnexpectedClientIdentity(t *testing.T) {
 	}
 	conn, err := rt.dialController(ctx, tlsConfig)
 	if err == nil {
+		// In TLS 1.3 the client handshake returns after sending Finished,
+		// before the server evaluates VerifyConnection and sends its alert.
+		// Reading from conn must fail immediately with the server's rejection
+		// alert or close, never succeed or time out waiting on an open session.
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [1]byte
+		_, readErr := conn.Read(buf[:])
 		conn.Close()
-		t.Fatal("controller accepted a trusted certificate with the wrong pinned identity")
+		if readErr == nil {
+			t.Fatal("controller accepted a trusted certificate with the wrong pinned identity")
+		}
+		if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("controller kept connection open instead of rejecting unexpected client identity: %v", readErr)
+		}
 	}
 
 	ctrl.mu.Lock()

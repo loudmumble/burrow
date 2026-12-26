@@ -185,3 +185,44 @@ func TestManagerDeterministicListOrder(t *testing.T) {
 	}
 }
 
+func TestManagerSetTokenVerifier(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cert, err := certgen.GenerateSelfSigned("burrow-test", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateSelfSigned: %v", err)
+	}
+	baseTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
+
+	mgr := New(ctx, baseTLS, func(conn net.Conn, _ string) { _ = conn.Close() })
+	defer mgr.CloseAll()
+
+	tokenPath := filepath.Join(t.TempDir(), "auth-token.bin")
+	tok, err := auth.LoadOrGenerateToken(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateToken: %v", err)
+	}
+	cv, err := auth.NewChallengeVerifier(tok[:])
+	if err != nil {
+		t.Fatalf("NewChallengeVerifier: %v", err)
+	}
+
+	mgr.SetTokenVerifier(cv, tokenPath)
+
+	// Base TLS config should remain plain TLS (not forced to mTLS).
+	if cfg := mgr.ServerTLSConfig(); cfg == nil || cfg.ClientAuth != tls.NoClientCert {
+		t.Fatalf("expected plain TLS config after SetTokenVerifier, got %+v", cfg)
+	}
+	// Cleartext transports should receive a BindingVerifier; TLS transports stay NullVerifier.
+	for _, name := range []string{"dns", "doh", "icmp"} {
+		if _, ok := mgr.GetVerifier(name).(auth.BindingVerifier); !ok {
+			t.Fatalf("expected BindingVerifier for %s after SetTokenVerifier", name)
+		}
+	}
+	if _, isNull := mgr.GetVerifier("raw").(auth.NullVerifier); !isNull {
+		t.Fatal("expected NullVerifier for raw transport")
+	}
+}
+
+

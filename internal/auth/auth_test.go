@@ -229,15 +229,15 @@ func TestChallengeVerifierBinding(t *testing.T) {
 		t.Fatalf("write response: %v", err)
 	}
 
-	result := <-resultCh
-	if result.err != nil {
-		t.Fatalf("VerifyBinding: %v", result.err)
+	res := <-resultCh
+	if res.err != nil {
+		t.Fatalf("VerifyBinding: %v", res.err)
 	}
-	if !bytes.Equal(result.binding.PSK(), tok[:]) {
+	if !bytes.Equal(res.binding.PSK(), tok[:]) {
 		t.Fatal("binding did not retain the verified token")
 	}
 	wantTranscript := append(append([]byte(nil), challenge...), response...)
-	if !bytes.Equal(result.binding.Transcript(), wantTranscript) {
+	if !bytes.Equal(res.binding.Transcript(), wantTranscript) {
 		t.Fatal("binding did not retain the verified challenge-response transcript")
 	}
 }
@@ -271,11 +271,11 @@ func TestMultiChallengeVerifierBindingSelectsMatchingToken(t *testing.T) {
 		t.Fatalf("write response: %v", err)
 	}
 
-	result := <-resultCh
-	if result.err != nil {
-		t.Fatalf("VerifyBinding: %v", result.err)
+	res := <-resultCh
+	if res.err != nil {
+		t.Fatalf("VerifyBinding: %v", res.err)
 	}
-	if !bytes.Equal(result.binding.PSK(), tok1[:]) {
+	if !bytes.Equal(res.binding.PSK(), tok1[:]) {
 		t.Fatal("binding did not select the token that authenticated the response")
 	}
 }

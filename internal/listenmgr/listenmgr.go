@@ -74,6 +74,34 @@ func (m *Manager) ServerTLSConfig() *tls.Config {
 	return m.tlsCfg
 }
 
+// SetTokenVerifier configures the app-layer token verifier for DNS/DoH/ICMP
+// transports without enabling mutual TLS on TLS listeners. Subsequent calls
+// retain up to 2 active verifiers for rotation support.
+func (m *Manager) SetTokenVerifier(tokenVerifier auth.Verifier, tokenPath string) {
+	if tokenVerifier == nil {
+		return
+	}
+	m.cfgMu.Lock()
+	m.addTokenVerifierLocked(tokenVerifier, tokenPath)
+	m.cfgMu.Unlock()
+}
+
+func (m *Manager) addTokenVerifierLocked(tokenVerifier auth.Verifier, tokenPath string) {
+	m.tokenVerifier = tokenVerifier
+	if tokenPath != "" {
+		m.tokenPath = tokenPath
+	}
+	// Add to verifiers list for rotation support, capped at 2 entries
+	// (previous + current) to prevent unbounded memory growth.
+	if len(m.verifiers) < 2 {
+		m.verifiers = append(m.verifiers, tokenVerifier)
+	} else {
+		// Evict oldest entry [0] and keep newest at [1].
+		m.verifiers[0] = m.verifiers[1]
+		m.verifiers[1] = tokenVerifier
+	}
+}
+
 // EnableMTLS activates mutual TLS using the provided CA bundle and sets the
 // app-layer token verifier for DNS/DoH/ICMP transports. Idempotent — safe to call
 // on every payload generation; subsequent calls ADD to the verifier list for
@@ -91,16 +119,8 @@ func (m *Manager) EnableMTLS(ca *certgen.CABundle, tokenVerifier auth.Verifier, 
 	if mtlsCfg != nil {
 		m.mtlsCfg = mtlsCfg
 	}
-	m.tokenVerifier = tokenVerifier
-	m.tokenPath = tokenPath
-	// Add to verifiers list for rotation support, capped at 2 entries
-	// (previous + current) to prevent unbounded memory growth.
-	if len(m.verifiers) < 2 {
-		m.verifiers = append(m.verifiers, tokenVerifier)
-	} else {
-		// Evict oldest entry [0] and keep newest at [1].
-		m.verifiers[0] = m.verifiers[1]
-		m.verifiers[1] = tokenVerifier
+	if tokenVerifier != nil {
+		m.addTokenVerifierLocked(tokenVerifier, tokenPath)
 	}
 	m.cfgMu.Unlock()
 }
