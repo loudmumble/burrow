@@ -84,9 +84,9 @@ func (s *Server) Start(ctx context.Context) error {
 	// REST API routes (only register if enabled)
 	if s.EnableAPI {
 		registerAPIRoutesFull(mux, s.Provider, s.ListenerMgr, s.PayloadGen, s.APIToken, s.TunnelClients, s.CertDir, s.Operators, s.Fingerprint)
-		// SSE event stream (protected by AuthMiddleware + rate limiting)
+		// SSE event stream (authenticated before charging shared rate-limit capacity)
 		h := &apiHandler{apiToken: s.APIToken, operators: s.Operators, rateLimiterAPI: rate.NewLimiter(rate.Limit(100), 200)}
-		mux.HandleFunc("GET /api/events", h.rateLimitMiddleware(h.rateLimiterAPI, h.AuthMiddleware(s.Events)))
+		mux.HandleFunc("GET /api/events", h.authenticatedRateLimit(h.rateLimiterAPI, s.Events))
 	}
 
 	// Root handler - conditionally serve WebUI
