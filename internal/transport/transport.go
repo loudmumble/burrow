@@ -5,7 +5,9 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"math"
 	"math/rand/v2"
@@ -16,6 +18,55 @@ import (
 
 // ErrTransportClosed is returned when the transport has been shut down.
 var ErrTransportClosed = errors.New("transport: closed")
+
+const verifiedClientIdentityPrefix = "mtls-sha256:"
+
+// authenticatedIdentityConn carries identity established by a transport's TLS
+// implementation when the returned net.Conn does not expose crypto/tls state.
+type authenticatedIdentityConn struct {
+	net.Conn
+	identity string
+}
+
+func (c *authenticatedIdentityConn) AuthenticatedIdentity() string {
+	return c.identity
+}
+
+// VerifiedClientIdentity derives an immutable agent identity from the leaf
+// certificate in a verified client chain. Unverified peer certificates never
+// produce an identity.
+func VerifiedClientIdentity(state tls.ConnectionState) string {
+	if len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(state.VerifiedChains[0][0].Raw)
+	return verifiedClientIdentityPrefix + hex.EncodeToString(sum[:])
+}
+
+// WithAuthenticatedIdentity attaches a TLS-verified identity to a virtual
+// transport connection. Connections without an identity remain unchanged.
+func WithAuthenticatedIdentity(conn net.Conn, identity string) net.Conn {
+	if identity == "" {
+		return conn
+	}
+	return &authenticatedIdentityConn{Conn: conn, identity: identity}
+}
+
+// PeerIdentity returns the TLS-verified client credential identity associated
+// with conn. For raw TLS it completes the handshake before reading verified
+// chains; virtual transports provide the identity captured by their TLS stack.
+func PeerIdentity(conn net.Conn) (string, error) {
+	if provider, ok := conn.(interface{ AuthenticatedIdentity() string }); ok {
+		return provider.AuthenticatedIdentity(), nil
+	}
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		if err := tlsConn.Handshake(); err != nil {
+			return "", err
+		}
+		return VerifiedClientIdentity(tlsConn.ConnectionState()), nil
+	}
+	return "", nil
+}
 
 // Transport is the universal interface for all burrow transports.
 // Every transport produces net.Conn that yamux can multiplex.

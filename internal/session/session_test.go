@@ -337,22 +337,26 @@ func TestServerOnConnection(t *testing.T) {
 	srv.Stop()
 }
 
-func TestFindByHostname(t *testing.T) {
+func TestFindByIdentity(t *testing.T) {
 	m := NewManager()
-	m.Add(&Info{ID: "s1", Hostname: "web-server", Active: true, CreatedAt: time.Now()})
-	m.Add(&Info{ID: "s2", Hostname: "db-server", Active: true, CreatedAt: time.Now()})
+	m.Add(&Info{ID: "s1", Hostname: "shared-host", CredentialID: "mtls:agent-1", Active: true, CreatedAt: time.Now()})
+	m.Add(&Info{ID: "s2", Hostname: "shared-host", CredentialID: "mtls:agent-2", Active: true, CreatedAt: time.Now()})
 
-	id, found := m.FindByHostname("web-server")
+	id, found := m.FindByIdentity("mtls:agent-1")
 	if !found {
-		t.Fatal("FindByHostname returned false for existing hostname")
+		t.Fatal("FindByIdentity returned false for existing credential")
 	}
 	if id != "s1" {
-		t.Errorf("FindByHostname = %q, want %q", id, "s1")
+		t.Errorf("FindByIdentity = %q, want %q", id, "s1")
+	}
+	id, found = m.FindByIdentity("mtls:agent-2")
+	if !found || id != "s2" {
+		t.Errorf("FindByIdentity for second same-host credential = %q, %v; want s2, true", id, found)
 	}
 
-	_, found = m.FindByHostname("nonexistent")
+	_, found = m.FindByIdentity("")
 	if found {
-		t.Error("FindByHostname returned true for nonexistent hostname")
+		t.Error("FindByIdentity returned true without an authenticated identity")
 	}
 }
 
@@ -368,16 +372,16 @@ func TestClearTunPrev(t *testing.T) {
 	m := NewManager()
 	// Manually set prev state to test clearing.
 	m.mu.Lock()
-	m.tunPrevHostname = "test-host"
+	m.tunPrevIdentity = "mtls:test-agent"
 	m.tunPrevRoutes = []string{"10.0.0.0/24"}
 	m.mu.Unlock()
 
-	if !m.WasTunActive("test-host") {
-		t.Error("WasTunActive should be true after setting tunPrevHostname")
+	if !m.WasTunActive("mtls:test-agent") {
+		t.Error("WasTunActive should be true after setting tunPrevIdentity")
 	}
 
 	m.ClearTunPrev()
-	if m.WasTunActive("test-host") {
+	if m.WasTunActive("mtls:test-agent") {
 		t.Error("WasTunActive should be false after ClearTunPrev")
 	}
 }
@@ -586,7 +590,7 @@ func TestReclaimSkipsAliveSession(t *testing.T) {
 
 func TestPrevStateSaveOnRemove(t *testing.T) {
 	m := NewManager()
-	m.Add(&Info{ID: "s1", Hostname: "pivot-host", Active: true, CreatedAt: time.Now()})
+	m.Add(&Info{ID: "s1", Hostname: "pivot-host", CredentialID: "mtls:pivot-agent", Active: true, CreatedAt: time.Now()})
 
 	// Add a tunnel and route to the session directly (bypassing ctrl).
 	ac := m.getConn("s1")
@@ -601,7 +605,7 @@ func TestPrevStateSaveOnRemove(t *testing.T) {
 	// Remove should save state for auto-restore.
 	m.Remove("s1")
 
-	prev := m.PrevState("pivot-host")
+	prev := m.PrevState("mtls:pivot-agent")
 	if prev == nil {
 		t.Fatal("PrevState should not be nil after Remove")
 	}
@@ -614,11 +618,29 @@ func TestPrevStateSaveOnRemove(t *testing.T) {
 	if len(prev.Routes) != 1 || prev.Routes[0] != "10.0.0.0/24" {
 		t.Errorf("routes = %v, want [10.0.0.0/24]", prev.Routes)
 	}
+	if hostile := m.PrevState("mtls:different-agent"); hostile != nil {
+		t.Fatal("different client credential received another agent's reconnect state")
+	}
 
 	// Clear and verify.
-	m.ClearPrevState("pivot-host")
-	if m.PrevState("pivot-host") != nil {
+	m.ClearPrevState("mtls:pivot-agent")
+	if m.PrevState("mtls:pivot-agent") != nil {
 		t.Error("PrevState should be nil after ClearPrevState")
+	}
+}
+
+func TestPrevStateNotSavedWithoutCredential(t *testing.T) {
+	m := NewManager()
+	m.Add(&Info{ID: "s1", Hostname: "claimed-host", Active: true, CreatedAt: time.Now()})
+
+	ac := m.getConn("s1")
+	ac.mu.Lock()
+	ac.routes["10.20.0.0/16"] = &web.RouteInfo{CIDR: "10.20.0.0/16", Active: true}
+	ac.mu.Unlock()
+
+	m.Remove("s1")
+	if m.PrevState("") != nil || len(m.prevStates) != 0 {
+		t.Error("state from an unauthenticated session must not be available for reconnect")
 	}
 }
 
@@ -652,13 +674,18 @@ func TestAddTunnelInvalidAddresses(t *testing.T) {
 
 func TestInfoIdentity(t *testing.T) {
 	i1 := &Info{Hostname: "host1"}
-	if i1.Identity() != "host1" {
-		t.Errorf("expected host1, got %s", i1.Identity())
+	if i1.Identity() != "" {
+		t.Errorf("expected no identity for an unauthenticated hostname, got %s", i1.Identity())
 	}
 
-	i2 := &Info{Hostname: "host1", TokenHash: "abcdef123456"}
-	if i2.Identity() != "host1|abcdef123456" {
-		t.Errorf("expected host1|abcdef123456, got %s", i2.Identity())
+	i2 := &Info{Hostname: "host1", CredentialID: "mtls:abcdef123456"}
+	if i2.Identity() != "mtls:abcdef123456" {
+		t.Errorf("expected credential identity, got %s", i2.Identity())
+	}
+
+	i2.Hostname = "renamed-host"
+	if i2.Identity() != "mtls:abcdef123456" {
+		t.Errorf("hostname changed credential identity to %s", i2.Identity())
 	}
 }
 

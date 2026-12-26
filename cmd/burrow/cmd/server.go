@@ -652,6 +652,11 @@ func handleAgentConn(conn net.Conn, mgr *session.Manager, lm *listenmgr.Manager,
 		fmt.Fprintf(serverErrLog, "[!] Auth failed from %s: %v\n", conn.RemoteAddr(), err)
 		return
 	}
+	credentialID, err := transport.PeerIdentity(conn)
+	if err != nil {
+		fmt.Fprintf(serverErrLog, "[!] TLS client authentication failed from %s: %v\n", conn.RemoteAddr(), err)
+		return
+	}
 
 	// Wrap cleartext transports (DNS/DoH/ICMP) with E2E ChaCha20-Poly1305
 	// encryption unless --no-tls was explicitly requested.
@@ -702,12 +707,12 @@ func handleAgentConn(conn net.Conn, mgr *session.Manager, lm *listenmgr.Manager,
 	}
 	info.Transport = transportName
 	info.Version = handshake.Version
-	info.TokenHash = verifier.TokenHash()
+	info.CredentialID = credentialID
 	info.ParentSessionID = parentSessionID
-	// Evict stale session for same hostname to prevent resource leaks (skip for
-	// chained child sessions so they never evict their parent on the same host).
-	if parentSessionID == "" {
-		if existingID, found := mgr.FindByHostname(handshake.Hostname); found {
+	// A reconnect may replace only a session authenticated by the same unique
+	// client credential. Self-asserted hostnames never select an eviction target.
+	if parentSessionID == "" && info.Identity() != "" {
+		if existingID, found := mgr.FindByIdentity(info.Identity()); found {
 			fmt.Fprintf(serverLog, "[*] Evicting stale session %s for reconnecting agent %s\n", existingID, handshake.Hostname)
 			mgr.Remove(existingID)
 		}

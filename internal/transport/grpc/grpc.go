@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 )
 
 func init() {
@@ -213,7 +214,13 @@ type tunnelServer struct {
 
 func (s *tunnelServer) Connect(stream pb.Tunnel_ConnectServer) error {
 	done := make(chan struct{})
-	conn := &grpcServerConn{stream: stream, done: done}
+	baseConn := &grpcServerConn{stream: stream, done: done}
+	var conn net.Conn = baseConn
+	if remotePeer, ok := peer.FromContext(stream.Context()); ok {
+		if tlsInfo, ok := remotePeer.AuthInfo.(credentials.TLSInfo); ok {
+			conn = transport.WithAuthenticatedIdentity(baseConn, transport.VerifiedClientIdentity(tlsInfo.State))
+		}
+	}
 	select {
 	case s.t.connCh <- conn:
 	case <-s.t.ctx.Done():

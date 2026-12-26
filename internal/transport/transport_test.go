@@ -1,9 +1,44 @@
 package transport
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"net"
 	"testing"
 	"time"
 )
+
+func TestVerifiedClientIdentityRequiresVerifiedChain(t *testing.T) {
+	cert := &x509.Certificate{Raw: []byte("unique agent certificate")}
+	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	if got := VerifiedClientIdentity(state); got != "" {
+		t.Fatalf("unverified peer certificate produced identity %q", got)
+	}
+
+	state.VerifiedChains = [][]*x509.Certificate{{cert}}
+	sum := sha256.Sum256(cert.Raw)
+	want := verifiedClientIdentityPrefix + hex.EncodeToString(sum[:])
+	if got := VerifiedClientIdentity(state); got != want {
+		t.Fatalf("VerifiedClientIdentity() = %q, want %q", got, want)
+	}
+}
+
+func TestVirtualTransportPreservesIdentity(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	wrapped := WithAuthenticatedIdentity(server, "mtls-sha256:agent-one")
+	got, err := PeerIdentity(wrapped)
+	if err != nil {
+		t.Fatalf("PeerIdentity: %v", err)
+	}
+	if got != "mtls-sha256:agent-one" {
+		t.Fatalf("PeerIdentity() = %q, want credential identity", got)
+	}
+}
 
 func TestBackoff(t *testing.T) {
 	// Backoff(base, attempt) = base * 2^attempt ± 10% jitter, capped at 15min.

@@ -139,6 +139,9 @@ func (t *WSTransport) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	t.mu.Unlock()
 
 	netConn := WebSocketNetConn(srvCtx, wsConn)
+	if r.TLS != nil {
+		netConn = transport.WithAuthenticatedIdentity(netConn, transport.VerifiedClientIdentity(*r.TLS))
+	}
 	select {
 	case t.connCh <- netConn:
 	case <-srvCtx.Done():

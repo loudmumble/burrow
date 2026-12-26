@@ -87,18 +87,20 @@ func (t *QUICTransport) acceptLoop(ln *quicGo.Listener) {
 		}
 
 		go func(qc *quicGo.Conn) {
+			identity := transport.VerifiedClientIdentity(qc.ConnectionState().TLS)
 			for {
 				stream, err := qc.AcceptStream(t.ctx)
 				if err != nil {
 					qc.CloseWithError(0, "accept stream failed")
 					return
 				}
-				sc := &quicStreamConn{
+				baseConn := &quicStreamConn{
 					stream:   stream,
 					qconn:    nil, // server-side: do NOT close the parent conn on stream close
 					localFn:  qc.LocalAddr,
 					remoteFn: qc.RemoteAddr,
 				}
+				sc := transport.WithAuthenticatedIdentity(baseConn, identity)
 				select {
 				case t.connCh <- sc:
 				case <-t.ctx.Done():
