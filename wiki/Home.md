@@ -68,7 +68,7 @@ How your tools' traffic reaches internal hosts through the agent.
 |--------|-------|-------------|-------------------|-------|
 | **SOCKS5** | TCP/UDP (L4) | None | Proxy for tools via proxychains / `burrow proxify` | `Ctrl+S` in TUI, or `burrow proxy socks5` |
 | **Port Forward** | TCP/UDP (L4) | None | Forward specific ports (`local`, `remote`, `relay`) | `t` in TUI, or `burrow tunnel local/remote -p tcp\|udp` |
-| **Reverse Forward** | TCP (L4) | None | Target connects outbound to yamux controller | `burrow tunnel reverse` (`-l`/`-e` + `-c`/`-r`) |
+| **Reverse Forward** | TCP (L4) | None | Target connects outbound to an mTLS-authenticated yamux controller | `burrow tunnel reverse` (`-l`/`--expose` + `-c`/`-r`) |
 | **TUN** | IP (L3) | Server only (Linux) | Full IP: TCP + UDP + ICMP. No proxychains | `Ctrl+T` in TUI, or `tun start` in session |
 | **TAP** | Ethernet (L2) | Server + Agent | Raw L2 Ethernet frames | `Ctrl+A` in TUI, or `tap start` in session |
 | **HTTP Tunnel** | TCP (L4) | None | SOCKS5 over HTTP when inbound only is reachable | `burrow tunnel server` + `burrow tunnel client` |
@@ -123,7 +123,7 @@ The server can send commands to connected agents via the REST API or TUI:
 | `burrow proxify` | Run command through SOCKS5 (Linux netns / `LD_PRELOAD` / env) | `-s`, `--no-dns`, `--dns-forward`, `--next-hop`, `--allow-env-only`, `-q` |
 | `burrow tunnel local` | Local port forward (TCP/UDP) | `-l`, `-r`, `-p tcp\|udp` |
 | `burrow tunnel remote` | Standalone port forward (TCP/UDP) | `-l`, `-r`, `-p tcp\|udp` |
-| `burrow tunnel reverse` | Yamux reverse tunnel (controller + agent) | `-l`, `-e` (controller) / `-c`, `-r`, `--max-retries` (agent) |
+| `burrow tunnel reverse` | mTLS-authenticated yamux reverse tunnel (controller + agent) | `-l`, `--expose`, `--cert`, `--key`, `--client-ca`, `--client-fp` (controller) / `-c`, `-r`, `--client-cert`, `--client-key`, `--fp` (agent) |
 | `burrow tunnel server` | HTTP tunnel server | `-l`, `-k` (required), `--path`, `-B`/`--basic` |
 | `burrow tunnel client` | HTTP tunnel client → local SOCKS5 | `-c`, `-l`, `-k`, `--header`, `-B`/`--basic` |
 | `burrow pivot` | Multi-hop SOCKS5 pivot chain | `--target`, `-p`, `--hop`, `--local-port` |

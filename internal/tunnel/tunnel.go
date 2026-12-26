@@ -4,16 +4,21 @@ package tunnel
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"math"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/loudmumble/burrow/internal/certgen"
 	"github.com/loudmumble/burrow/internal/mux"
 	"github.com/loudmumble/burrow/internal/relay"
 	"github.com/loudmumble/burrow/internal/transport"
@@ -229,14 +234,16 @@ func (t *Tunnel) BytesTransferred() (int64, int64) {
 
 // ReverseConfig configures a reverse tunnel connector.
 type ReverseConfig struct {
-	AgentAddr         string
-	LocalTarget       string
-	KeepaliveInterval time.Duration
-	BaseDelay         time.Duration
-	MaxDelay          time.Duration
-	MaxRetries        int
-	Jitter            float64
-	Logger            *log.Logger
+	AgentAddr             string
+	LocalTarget           string
+	TLSCertificate        tls.Certificate
+	ControllerFingerprint string
+	KeepaliveInterval     time.Duration
+	BaseDelay             time.Duration
+	MaxDelay              time.Duration
+	MaxRetries            int
+	Jitter                float64
+	Logger                *log.Logger
 }
 
 // DefaultReverseConfig returns sensible defaults for reverse tunnels.
@@ -367,13 +374,17 @@ func (rt *ReverseTunnel) ConnectOutbound(ctx context.Context) error {
 	rt.mu.Unlock()
 	defer cancel()
 
+	tlsConfig, err := rt.controllerTLSConfig()
+	if err != nil {
+		return err
+	}
+
 	for attempt := 0; attempt <= rt.config.MaxRetries; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		network := transport.NetworkForAddr(rt.config.AgentAddr, "tcp")
-		conn, err := net.DialTimeout(network, rt.config.AgentAddr, 10*time.Second)
+		conn, err := rt.dialController(ctx, tlsConfig)
 		if err != nil {
 			delay := rt.backoffDelay(attempt)
 			rt.logger.Printf("[reverse] connect attempt %d/%d to %s failed: %v (retry in %v)",
@@ -387,8 +398,7 @@ func (rt *ReverseTunnel) ConnectOutbound(ctx context.Context) error {
 			}
 		}
 
-		transport.TuneConn(conn)
-		rt.logger.Printf("[reverse] connected to %s (forwarding to %s)", rt.config.AgentAddr, rt.config.LocalTarget)
+		rt.logger.Printf("[reverse] authenticated connection to %s (forwarding to %s)", rt.config.AgentAddr, rt.config.LocalTarget)
 		rt.mu.Lock()
 		rt.retries = 0
 		rt.mu.Unlock()
@@ -406,6 +416,57 @@ func (rt *ReverseTunnel) ConnectOutbound(ctx context.Context) error {
 	}
 
 	return fmt.Errorf("max retries (%d) exceeded connecting to %s", rt.config.MaxRetries, rt.config.AgentAddr)
+}
+
+const reverseTLSHandshakeTimeout = 10 * time.Second
+
+func (rt *ReverseTunnel) controllerTLSConfig() (*tls.Config, error) {
+	if len(rt.config.TLSCertificate.Certificate) == 0 || rt.config.TLSCertificate.PrivateKey == nil {
+		return nil, errors.New("reverse tunnel requires a client TLS certificate and private key")
+	}
+
+	fingerprint, err := normalizeSHA256Fingerprint(rt.config.ControllerFingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("reverse tunnel controller fingerprint: %w", err)
+	}
+
+	tlsConfig := certgen.TLSConfig(rt.config.TLSCertificate, fingerprint)
+	tlsConfig.MinVersion = tls.VersionTLS12
+	return tlsConfig, nil
+}
+
+func (rt *ReverseTunnel) dialController(ctx context.Context, tlsConfig *tls.Config) (net.Conn, error) {
+	network := transport.NetworkForAddr(rt.config.AgentAddr, "tcp")
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	rawConn, err := dialer.DialContext(ctx, network, rt.config.AgentAddr)
+	if err != nil {
+		return nil, err
+	}
+	transport.TuneConn(rawConn)
+
+	tlsConn := tls.Client(rawConn, tlsConfig)
+	handshakeCtx, cancel := context.WithTimeout(ctx, reverseTLSHandshakeTimeout)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+		rawConn.Close()
+		return nil, fmt.Errorf("mutual TLS handshake: %w", err)
+	}
+	return tlsConn, nil
+}
+
+func normalizeSHA256Fingerprint(fingerprint string) (string, error) {
+	compact := strings.ReplaceAll(strings.TrimSpace(fingerprint), ":", "")
+	decoded, err := hex.DecodeString(compact)
+	if err != nil || len(decoded) != 32 {
+		return "", errors.New("must be a full 32-byte SHA-256 certificate fingerprint")
+	}
+
+	encoded := strings.ToUpper(hex.EncodeToString(decoded))
+	parts := make([]string, 0, 32)
+	for i := 0; i < len(encoded); i += 2 {
+		parts = append(parts, encoded[i:i+2])
+	}
+	return strings.Join(parts, ":"), nil
 }
 
 func (rt *ReverseTunnel) serveYamux(ctx context.Context, conn net.Conn) error {
@@ -441,12 +502,16 @@ type ReverseController struct {
 	PublicAddr  string
 	Logger      *log.Logger
 
-	mu        sync.Mutex
-	ctrlLn    net.Listener
-	pubLn     net.Listener
-	activeSes *mux.Session
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	mu                sync.Mutex
+	ctrlLn            net.Listener
+	pubLn             net.Listener
+	activeSes         *mux.Session
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	tlsCertificate    tls.Certificate
+	clientCAs         *x509.CertPool
+	clientFingerprint string
+	stopped           bool
 }
 
 // NewReverseController creates a controller pairing ControlAddr (agent dial-in)
@@ -459,16 +524,32 @@ func NewReverseController(controlAddr, publicAddr string) *ReverseController {
 	}
 }
 
+// NewReverseControllerWithTLS creates a controller that authenticates the
+// expected control peer with a pinned, client-CA-signed certificate before yamux.
+func NewReverseControllerWithTLS(controlAddr, publicAddr string, certificate tls.Certificate, clientCAs *x509.CertPool, clientFingerprint string) *ReverseController {
+	rc := NewReverseController(controlAddr, publicAddr)
+	rc.tlsCertificate = certificate
+	rc.clientCAs = clientCAs
+	rc.clientFingerprint = clientFingerprint
+	return rc
+}
+
 // StartWithContext listens on ControlAddr and PublicAddr. Non-blocking.
 func (rc *ReverseController) StartWithContext(ctx context.Context) error {
+	tlsConfig, err := rc.controlTLSConfig()
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 
 	ctrlNet := transport.NetworkForAddr(rc.ControlAddr, "tcp")
-	ctrlLn, err := net.Listen(ctrlNet, rc.ControlAddr)
+	rawCtrlLn, err := net.Listen(ctrlNet, rc.ControlAddr)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("reverse controller control listen: %w", err)
 	}
+	ctrlLn := tls.NewListener(rawCtrlLn, tlsConfig)
 
 	pubNet := transport.NetworkForAddr(rc.PublicAddr, "tcp")
 	pubLn, err := net.Listen(pubNet, rc.PublicAddr)
@@ -482,6 +563,7 @@ func (rc *ReverseController) StartWithContext(ctx context.Context) error {
 	rc.cancel = cancel
 	rc.ctrlLn = ctrlLn
 	rc.pubLn = pubLn
+	rc.stopped = false
 	rc.mu.Unlock()
 
 	go func() {
@@ -502,6 +584,35 @@ func (rc *ReverseController) StartWithContext(ctx context.Context) error {
 	return nil
 }
 
+func (rc *ReverseController) controlTLSConfig() (*tls.Config, error) {
+	if len(rc.tlsCertificate.Certificate) == 0 || rc.tlsCertificate.PrivateKey == nil {
+		return nil, errors.New("reverse controller requires a TLS certificate and private key")
+	}
+	if rc.clientCAs == nil || len(rc.clientCAs.Subjects()) == 0 {
+		return nil, errors.New("reverse controller requires a non-empty trusted client CA pool")
+	}
+	clientFingerprint, err := normalizeSHA256Fingerprint(rc.clientFingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("reverse controller client fingerprint: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{rc.tlsCertificate},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    rc.clientCAs,
+		MinVersion:   tls.VersionTLS12,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return errors.New("reverse controller client did not present a certificate")
+			}
+			actual := certgen.Fingerprint(state.PeerCertificates[0])
+			if actual != clientFingerprint {
+				return fmt.Errorf("reverse controller client certificate fingerprint mismatch: expected %s, got %s", clientFingerprint, actual)
+			}
+			return nil
+		},
+	}, nil
+}
+
 func (rc *ReverseController) acceptControlLoop(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
@@ -511,20 +622,54 @@ func (rc *ReverseController) acceptControlLoop(ctx context.Context, ln net.Liste
 			}
 			continue
 		}
-		transport.TuneConn(conn)
-		sess, err := mux.NewClientSession(conn)
-		if err != nil {
-			conn.Close()
-			continue
-		}
-		rc.mu.Lock()
-		if rc.activeSes != nil {
-			rc.activeSes.Close()
-		}
-		rc.activeSes = sess
-		rc.mu.Unlock()
-		rc.Logger.Printf("[reverse-ctrl] reverse tunnel connected from %s", conn.RemoteAddr())
+		rc.wg.Add(1)
+		go func() {
+			defer rc.wg.Done()
+			rc.authenticateControl(ctx, conn)
+		}()
 	}
+}
+
+func (rc *ReverseController) authenticateControl(ctx context.Context, conn net.Conn) {
+	transport.TuneConn(conn)
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		conn.Close()
+		rc.Logger.Printf("[reverse-ctrl] rejected non-TLS control connection from %s", conn.RemoteAddr())
+		return
+	}
+
+	handshakeCtx, cancel := context.WithTimeout(ctx, reverseTLSHandshakeTimeout)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+		conn.Close()
+		rc.Logger.Printf("[reverse-ctrl] rejected unauthenticated control connection from %s: %v", conn.RemoteAddr(), err)
+		return
+	}
+	if len(tlsConn.ConnectionState().VerifiedChains) == 0 {
+		conn.Close()
+		rc.Logger.Printf("[reverse-ctrl] rejected unverified control connection from %s", conn.RemoteAddr())
+		return
+	}
+
+	sess, err := mux.NewClientSession(conn)
+	if err != nil {
+		conn.Close()
+		return
+	}
+
+	rc.mu.Lock()
+	if rc.stopped || ctx.Err() != nil {
+		rc.mu.Unlock()
+		sess.Close()
+		return
+	}
+	if rc.activeSes != nil {
+		rc.activeSes.Close()
+	}
+	rc.activeSes = sess
+	rc.mu.Unlock()
+	rc.Logger.Printf("[reverse-ctrl] authenticated reverse tunnel connected from %s", conn.RemoteAddr())
 }
 
 func (rc *ReverseController) acceptPublicLoop(ctx context.Context, ln net.Listener) {
@@ -586,6 +731,7 @@ func (rc *ReverseController) PublicListenAddr() string {
 // Stop shuts down the controller and waits for active streams to finish.
 func (rc *ReverseController) Stop() {
 	rc.mu.Lock()
+	rc.stopped = true
 	cancel := rc.cancel
 	ctrlLn := rc.ctrlLn
 	pubLn := rc.pubLn
