@@ -87,10 +87,22 @@ func (m *Manager) SetTokenVerifier(tokenVerifier auth.Verifier, tokenPath string
 }
 
 func (m *Manager) addTokenVerifierLocked(tokenVerifier auth.Verifier, tokenPath string) {
-	m.tokenVerifier = tokenVerifier
 	if tokenPath != "" {
 		m.tokenPath = tokenPath
+		if records, err := auth.LoadTokenRecords(tokenPath); err == nil {
+			if authoritative, cvErr := auth.NewExpiringMultiChallengeVerifier(records); cvErr == nil {
+				tokenVerifier = authoritative
+			}
+		}
 	}
+	if tokenVerifier == nil {
+		return
+	}
+	m.installVerifierLocked(tokenVerifier)
+}
+
+func (m *Manager) installVerifierLocked(tokenVerifier auth.Verifier) {
+	m.tokenVerifier = tokenVerifier
 	// Add to verifiers list for rotation support, capped at 2 entries
 	// (previous + current) to prevent unbounded memory growth.
 	if len(m.verifiers) < 2 {
@@ -328,6 +340,8 @@ func genID() string {
 }
 
 // RotateToken rotates the auth token, keeping the old one valid for gracePeriod.
+// The new expiring verifier is built before the credential file is atomically
+// updated so live admission and on-disk state remain coordinated on failure.
 func (m *Manager) RotateToken(gracePeriod time.Duration) error {
 	m.cfgMu.Lock()
 	defer m.cfgMu.Unlock()
@@ -336,30 +350,22 @@ func (m *Manager) RotateToken(gracePeriod time.Duration) error {
 		return fmt.Errorf("token path not set — mTLS not enabled")
 	}
 
-	_, err := auth.RotateToken(m.tokenPath, gracePeriod)
+	records, err := auth.PrepareTokenRotation(m.tokenPath, gracePeriod)
 	if err != nil {
 		return fmt.Errorf("rotate token: %w", err)
 	}
 
-	// Load all valid tokens and create a multi-token verifier
-	tokens, err := auth.LoadTokens(m.tokenPath)
-	if err != nil {
-		return fmt.Errorf("load tokens after rotation: %w", err)
-	}
-
-	// Create new verifiers that accept all active tokens
-	newCV, err := auth.NewMultiChallengeVerifier(tokens)
+	// Build the live expiring verifier before modifying disk so any construction
+	// error leaves both disk and live admission unchanged.
+	newCV, err := auth.NewExpiringMultiChallengeVerifier(records)
 	if err != nil {
 		return fmt.Errorf("create multi-challenge verifier: %w", err)
 	}
 
-	m.tokenVerifier = newCV
-	if len(m.verifiers) < 2 {
-		m.verifiers = append(m.verifiers, newCV)
-	} else {
-		m.verifiers[0] = m.verifiers[1]
-		m.verifiers[1] = newCV
+	if err := auth.WriteTokenRecordsAtomic(m.tokenPath, records); err != nil {
+		return fmt.Errorf("save rotated token: %w", err)
 	}
 
+	m.installVerifierLocked(newCV)
 	return nil
 }

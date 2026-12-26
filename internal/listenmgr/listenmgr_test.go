@@ -3,6 +3,7 @@ package listenmgr
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"net"
 	"path/filepath"
 	"testing"
@@ -224,5 +225,115 @@ func TestManagerSetTokenVerifier(t *testing.T) {
 		t.Fatal("expected NullVerifier for raw transport")
 	}
 }
+
+func TestManagerRotationGracePreservedAndEnforcesExpiry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cert, err := certgen.GenerateSelfSigned("burrow-test", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateSelfSigned: %v", err)
+	}
+	baseTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
+	ca, err := certgen.GenerateCA("burrow-test-ca", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+
+	verifyWith := func(v auth.Verifier, tok [auth.TokenLen]byte) error {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- v.Verify(server)
+		}()
+		challenge := make([]byte, auth.ChallengeLen)
+		if _, err := io.ReadFull(client, challenge); err != nil {
+			return err
+		}
+		if _, err := client.Write(auth.Response(tok[:], challenge)); err != nil {
+			return err
+		}
+		return <-errCh
+	}
+
+	tokenPath := filepath.Join(t.TempDir(), "auth-token.bin")
+	t1, err := auth.LoadOrGenerateToken(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateToken: %v", err)
+	}
+	staleSingleVerifier, err := auth.NewChallengeVerifier(t1[:])
+	if err != nil {
+		t.Fatalf("NewChallengeVerifier: %v", err)
+	}
+
+	mgr := New(ctx, baseTLS, func(conn net.Conn, _ string) { _ = conn.Close() })
+	defer mgr.CloseAll()
+	mgr.SetTokenVerifier(staleSingleVerifier, tokenPath)
+
+	// Rotate with a 2-second grace period so both t1 and t2 are valid.
+	if err := mgr.RotateToken(2 * time.Second); err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+	records, err := auth.LoadTokenRecords(tokenPath)
+	if err != nil || len(records) != 2 {
+		t.Fatalf("LoadTokenRecords after rotate: records=%d err=%v", len(records), err)
+	}
+	t2 := records[1].Token
+
+	// Overlapping EnableMTLS passing a stale single-token verifier must not
+	// drop t1 (grace period) or regress t2 (newly rotated token).
+	mgr.EnableMTLS(ca, staleSingleVerifier, tokenPath)
+	v := mgr.GetVerifier("dns")
+	if err := verifyWith(v, t1); err != nil {
+		t.Fatalf("EnableMTLS dropped previous token during grace period: %v", err)
+	}
+	if err := verifyWith(v, t2); err != nil {
+		t.Fatalf("EnableMTLS overwrote newly rotated token with stale verifier: %v", err)
+	}
+
+	// Simulated server restart loading from tokenPath must also preserve both tokens.
+	restarted := New(ctx, baseTLS, func(conn net.Conn, _ string) { _ = conn.Close() })
+	defer restarted.CloseAll()
+	restartRecords, err := auth.LoadOrGenerateTokenRecords(tokenPath)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateTokenRecords on restart: %v", err)
+	}
+	restartCV, err := auth.NewExpiringMultiChallengeVerifier(restartRecords)
+	if err != nil {
+		t.Fatalf("NewExpiringMultiChallengeVerifier on restart: %v", err)
+	}
+	restarted.SetTokenVerifier(restartCV, tokenPath)
+	rv := restarted.GetVerifier("dns")
+	if err := verifyWith(rv, t1); err != nil {
+		t.Fatalf("restarted manager dropped previous token during grace period: %v", err)
+	}
+	if err := verifyWith(rv, t2); err != nil {
+		t.Fatalf("restarted manager rejected active token: %v", err)
+	}
+
+	// Live admission must enforce grace expiry without any reload or restart.
+	if err := mgr.RotateToken(150 * time.Millisecond); err != nil {
+		t.Fatalf("RotateToken short grace: %v", err)
+	}
+	shortRecords, err := auth.LoadTokenRecords(tokenPath)
+	if err != nil || len(shortRecords) == 0 {
+		t.Fatalf("LoadTokenRecords short grace: %v", err)
+	}
+	t3 := shortRecords[len(shortRecords)-1].Token
+	liveV := mgr.GetVerifier("dns")
+	if err := verifyWith(liveV, t2); err != nil {
+		t.Fatalf("previous token should succeed before short grace expires: %v", err)
+	}
+	time.Sleep(220 * time.Millisecond)
+	if err := verifyWith(liveV, t2); err == nil {
+		t.Fatal("previous token remained accepted after grace period elapsed")
+	}
+	if err := verifyWith(liveV, t3); err != nil {
+		t.Fatalf("newest token rejected after old token expired: %v", err)
+	}
+}
+
 
 

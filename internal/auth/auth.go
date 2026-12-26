@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -230,149 +231,248 @@ func GenerateToken() ([TokenLen]byte, error) {
 	return t, err
 }
 
+// TokenRecord pairs a 32-byte auth token with its expiration timestamp.
+// A zero ExpiresAt indicates no expiry (legacy or direct callers).
+type TokenRecord struct {
+	Token     [TokenLen]byte
+	ExpiresAt time.Time
+}
+
+func (r TokenRecord) isValidAt(now time.Time) bool {
+	return r.ExpiresAt.IsZero() || r.ExpiresAt.After(now)
+}
+
+func encodeTokenRecords(records []TokenRecord) []byte {
+	buf := make([]byte, len(records)*TokenRecordLen)
+	for i, rec := range records {
+		offset := i * TokenRecordLen
+		copy(buf[offset:offset+TokenLen], rec.Token[:])
+		var unixExp uint64
+		if !rec.ExpiresAt.IsZero() {
+			unixExp = uint64(rec.ExpiresAt.Unix())
+		}
+		binary.LittleEndian.PutUint64(buf[offset+TokenLen:offset+TokenRecordLen], unixExp)
+	}
+	return buf
+}
+
+// writeFileAtomic writes data to a temporary file in the same directory with
+// perm (0600), syncs it, and renames it into place so readers never see a
+// partially written credential file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".auth-token-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// WriteTokenRecordsAtomic atomically writes token records to path with mode 0600.
+func WriteTokenRecordsAtomic(path string, records []TokenRecord) error {
+	if len(records) == 0 {
+		return fmt.Errorf("no token records to write")
+	}
+	return writeFileAtomic(path, encodeTokenRecords(records), 0600)
+}
+
 // LoadOrGenerateToken loads a token from path or generates a new one and saves it.
 // The file format is [32 bytes token][8 bytes unix expiry as uint64 LE].
 // For backward compatibility, a bare 32-byte file is accepted and upgraded in place.
 func LoadOrGenerateToken(path string) ([TokenLen]byte, error) {
+	records, err := LoadOrGenerateTokenRecords(path)
+	if err != nil {
+		return [TokenLen]byte{}, err
+	}
+	return records[len(records)-1].Token, nil
+}
+
+// LoadOrGenerateTokenRecords returns all currently valid token records from path
+// (oldest to newest), generating and persisting a fresh token if the file is
+// missing or all stored tokens have expired. Legacy bare 32-byte files are
+// upgraded in place.
+func LoadOrGenerateTokenRecords(path string) ([]TokenRecord, error) {
 	data, err := os.ReadFile(path)
 	if err == nil {
 		now := time.Now()
-		// Rotated format: [old_token][old_expiry][new_token][new_expiry]
-		if len(data) == TokenRecordLen*2 {
-			// Prefer the newest record (index 1), falling back to record 0 if only it is valid.
-			for _, offset := range []int{TokenRecordLen, 0} {
+		if len(data) == TokenRecordLen*2 || len(data) == TokenRecordLen {
+			var valid []TokenRecord
+			numRecords := len(data) / TokenRecordLen
+			for i := 0; i < numRecords; i++ {
+				offset := i * TokenRecordLen
+				var rec TokenRecord
+				copy(rec.Token[:], data[offset:offset+TokenLen])
 				expiry := binary.LittleEndian.Uint64(data[offset+TokenLen : offset+TokenRecordLen])
-				if time.Unix(int64(expiry), 0).After(now) {
-					var t [TokenLen]byte
-					copy(t[:], data[offset:offset+TokenLen])
-					return t, nil
+				rec.ExpiresAt = time.Unix(int64(expiry), 0)
+				if rec.isValidAt(now) {
+					valid = append(valid, rec)
 				}
 			}
-			// Both rotated tokens expired — will regenerate below
-		} else if len(data) == TokenRecordLen {
-			var t [TokenLen]byte
-			copy(t[:], data[:TokenLen])
-			expiry := binary.LittleEndian.Uint64(data[TokenLen:])
-			if time.Unix(int64(expiry), 0).After(now) {
-				return t, nil
+			if len(valid) > 0 {
+				return valid, nil
 			}
-			// Token expired — will regenerate below
+			// All stored tokens expired — will regenerate below.
 		} else if len(data) == TokenLen {
 			// Legacy format: bare 32-byte token, no expiry. Upgrade in place.
-			var t [TokenLen]byte
-			copy(t[:], data)
-			// Write new format with default expiry
-			newData := make([]byte, TokenRecordLen)
-			copy(newData, t[:])
-			binary.LittleEndian.PutUint64(newData[TokenLen:], uint64(now.Add(DefaultTokenExpiry).Unix()))
-			_ = os.WriteFile(path, newData, 0600)
-			return t, nil
+			rec := TokenRecord{
+				ExpiresAt: now.Add(DefaultTokenExpiry),
+			}
+			copy(rec.Token[:], data)
+			_ = WriteTokenRecordsAtomic(path, []TokenRecord{rec})
+			return []TokenRecord{rec}, nil
 		}
 	}
+
 	// Generate new token
 	t, err := GenerateToken()
 	if err != nil {
-		return t, fmt.Errorf("generate token: %w", err)
+		return nil, fmt.Errorf("generate token: %w", err)
 	}
-	record := make([]byte, TokenRecordLen)
-	copy(record, t[:])
-	binary.LittleEndian.PutUint64(record[TokenLen:], uint64(time.Now().Add(DefaultTokenExpiry).Unix()))
-	if err := os.WriteFile(path, record, 0600); err != nil {
-		return t, fmt.Errorf("save token: %w", err)
+	rec := TokenRecord{
+		Token:     t,
+		ExpiresAt: time.Now().Add(DefaultTokenExpiry),
 	}
-	return t, nil
+	if err := WriteTokenRecordsAtomic(path, []TokenRecord{rec}); err != nil {
+		return nil, fmt.Errorf("save token: %w", err)
+	}
+	return []TokenRecord{rec}, nil
 }
 
-// RotateToken generates a new token while keeping the old one valid for gracePeriod.
-// The file will contain two records: [old_token][old_expiry][new_token][new_expiry].
-// Returns the new token. Callers should create new verifiers from the new token.
-func RotateToken(path string, gracePeriod time.Duration) ([TokenLen]byte, error) {
+// PrepareTokenRotation reads the active token from path and prepares the
+// rotated [old_with_grace, new] record pair in memory without modifying path.
+// Callers can construct and validate verifiers before committing via
+// WriteTokenRecordsAtomic.
+func PrepareTokenRotation(path string, gracePeriod time.Duration) ([]TokenRecord, error) {
 	if gracePeriod <= 0 {
 		gracePeriod = DefaultRotationGrace
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return [TokenLen]byte{}, fmt.Errorf("read token: %w", err)
+		return nil, fmt.Errorf("read token: %w", err)
 	}
 
-	// Parse existing token(s)
 	var oldToken [TokenLen]byte
-	var oldExpiry uint64
-
 	if len(data) == TokenRecordLen {
-		// Single record
 		copy(oldToken[:], data[:TokenLen])
-		oldExpiry = binary.LittleEndian.Uint64(data[TokenLen:])
 	} else if len(data) == TokenRecordLen*2 {
-		// Two records — take the newer one (second record)
-		copy(oldToken[:], data[TokenRecordLen:TokenRecordLen*2])
-		oldExpiry = binary.LittleEndian.Uint64(data[TokenRecordLen+TokenLen:])
+		// Two records — rotate from the newer (second) record.
+		copy(oldToken[:], data[TokenRecordLen:TokenRecordLen+TokenLen])
 	} else {
-		return [TokenLen]byte{}, fmt.Errorf("invalid token file size: %d", len(data))
+		return nil, fmt.Errorf("invalid token file size: %d", len(data))
 	}
 
-	// Keep old token valid only for gracePeriod from now (not oldExpiry + gracePeriod).
-	_ = oldExpiry
-	newOldExpiry := uint64(time.Now().Add(gracePeriod).Unix())
-
-	// Generate new token
 	newToken, err := GenerateToken()
 	if err != nil {
-		return newToken, fmt.Errorf("generate new token: %w", err)
-	}
-	newExpiry := uint64(time.Now().Add(DefaultTokenExpiry).Unix())
-
-	// Write both records: [old_token][old_expiry_extended][new_token][new_expiry]
-	record := make([]byte, TokenRecordLen*2)
-	copy(record[:TokenLen], oldToken[:])
-	binary.LittleEndian.PutUint64(record[TokenLen:], newOldExpiry)
-	copy(record[TokenRecordLen:TokenRecordLen*2], newToken[:])
-	binary.LittleEndian.PutUint64(record[TokenRecordLen+TokenLen:], newExpiry)
-
-	if err := os.WriteFile(path, record, 0600); err != nil {
-		return newToken, fmt.Errorf("save rotated token: %w", err)
+		return nil, fmt.Errorf("generate new token: %w", err)
 	}
 
-	return newToken, nil
+	now := time.Now()
+	records := []TokenRecord{
+		{
+			Token:     oldToken,
+			ExpiresAt: now.Add(gracePeriod),
+		},
+		{
+			Token:     newToken,
+			ExpiresAt: now.Add(DefaultTokenExpiry),
+		},
+	}
+	return records, nil
 }
 
-// LoadTokens loads all valid tokens from path. Returns up to 2 tokens (current + rotating old).
+// RotateToken generates a new token while keeping the old one valid for gracePeriod.
+// The file will contain two records: [old_token][old_expiry][new_token][new_expiry].
+// Returns the new token. Callers should create new verifiers from the returned records.
+func RotateToken(path string, gracePeriod time.Duration) ([TokenLen]byte, error) {
+	records, err := PrepareTokenRotation(path, gracePeriod)
+	if err != nil {
+		return [TokenLen]byte{}, err
+	}
+	if err := WriteTokenRecordsAtomic(path, records); err != nil {
+		return [TokenLen]byte{}, fmt.Errorf("save rotated token: %w", err)
+	}
+	return records[1].Token, nil
+}
+
+// LoadTokenRecords loads all currently valid token records (with expiry) from path.
 // Backward compatible with legacy 32-byte format.
-func LoadTokens(path string) ([][TokenLen]byte, error) {
+func LoadTokenRecords(path string) ([]TokenRecord, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 
 	now := time.Now()
-	var tokens [][TokenLen]byte
+	var records []TokenRecord
 
 	// Try new format first
 	if len(data) >= TokenRecordLen {
 		numRecords := len(data) / TokenRecordLen
 		for i := 0; i < numRecords; i++ {
 			offset := i * TokenRecordLen
-			var t [TokenLen]byte
-			copy(t[:], data[offset:offset+TokenLen])
+			var rec TokenRecord
+			copy(rec.Token[:], data[offset:offset+TokenLen])
 			expiry := binary.LittleEndian.Uint64(data[offset+TokenLen : offset+TokenRecordLen])
-			if time.Unix(int64(expiry), 0).After(now) {
-				tokens = append(tokens, t)
+			rec.ExpiresAt = time.Unix(int64(expiry), 0)
+			if rec.isValidAt(now) {
+				records = append(records, rec)
 			}
 		}
-		if len(tokens) > 0 {
-			return tokens, nil
+		if len(records) > 0 {
+			return records, nil
 		}
 	}
 
 	// Legacy format: bare 32-byte token
 	if len(data) == TokenLen {
-		var t [TokenLen]byte
-		copy(t[:], data)
-		return [][TokenLen]byte{t}, nil
+		var rec TokenRecord
+		copy(rec.Token[:], data)
+		return []TokenRecord{rec}, nil
 	}
 
 	return nil, fmt.Errorf("no valid tokens found in %s", path)
+}
+
+// LoadTokens loads all valid tokens from path. Returns up to 2 tokens (current + rotating old).
+// Backward compatible with legacy 32-byte format.
+func LoadTokens(path string) ([][TokenLen]byte, error) {
+	records, err := LoadTokenRecords(path)
+	if err != nil {
+		return nil, err
+	}
+	tokens := make([][TokenLen]byte, len(records))
+	for i, rec := range records {
+		tokens[i] = rec.Token
+	}
+	return tokens, nil
 }
 
 // MultiTokenVerifier accepts any of the configured tokens.
@@ -417,9 +517,10 @@ func (v *MultiTokenVerifier) TokenHash() string {
 	return hex.EncodeToString(h[:])
 }
 
-// MultiChallengeVerifier sends a random challenge and verifies the HMAC against any stored token.
+// MultiChallengeVerifier sends a random challenge and verifies the HMAC against
+// any unexpired stored token record.
 type MultiChallengeVerifier struct {
-	tokens  [][TokenLen]byte
+	records []TokenRecord
 	timeout time.Duration
 }
 
@@ -428,19 +529,32 @@ func NewMultiChallengeVerifier(tokens [][TokenLen]byte) (*MultiChallengeVerifier
 	if len(tokens) == 0 {
 		return nil, fmt.Errorf("no tokens provided")
 	}
+	records := make([]TokenRecord, len(tokens))
+	for i, tok := range tokens {
+		records[i] = TokenRecord{Token: tok}
+	}
+	return NewExpiringMultiChallengeVerifier(records)
+}
+
+// NewExpiringMultiChallengeVerifier creates a challenge-response verifier that
+// enforces each TokenRecord's ExpiresAt deadline on every new handshake.
+func NewExpiringMultiChallengeVerifier(records []TokenRecord) (*MultiChallengeVerifier, error) {
+	if len(records) == 0 {
+		return nil, fmt.Errorf("no tokens provided")
+	}
 	v := &MultiChallengeVerifier{timeout: 10 * time.Second}
-	v.tokens = make([][TokenLen]byte, len(tokens))
-	copy(v.tokens, tokens)
+	v.records = make([]TokenRecord, len(records))
+	copy(v.records, records)
 	return v, nil
 }
 
-// Verify sends a random challenge, reads the HMAC response, and verifies it against any stored token.
+// Verify sends a random challenge, reads the HMAC response, and verifies it against any unexpired stored token.
 func (v *MultiChallengeVerifier) Verify(conn net.Conn) error {
 	_, err := v.VerifyBinding(conn)
 	return err
 }
 
-// VerifyBinding verifies the response and returns the matching token and transcript.
+// VerifyBinding verifies the response against unexpired tokens and returns the matching token and transcript.
 func (v *MultiChallengeVerifier) VerifyBinding(conn net.Conn) (*SessionBinding, error) {
 	if v.timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(v.timeout))
@@ -457,17 +571,28 @@ func (v *MultiChallengeVerifier) VerifyBinding(conn net.Conn) (*SessionBinding, 
 	if _, err := io.ReadFull(conn, resp); err != nil {
 		return nil, fmt.Errorf("%w: read response: %v", ErrAuthFailed, err)
 	}
-	for i := range v.tokens {
-		expected := hmacSHA256(v.tokens[i][:], challenge)
+	now := time.Now()
+	for i := range v.records {
+		if !v.records[i].isValidAt(now) {
+			continue
+		}
+		expected := hmacSHA256(v.records[i].Token[:], challenge)
 		if hmac.Equal(resp, expected) {
-			return NewSessionBinding(v.tokens[i][:], challenge, resp)
+			return NewSessionBinding(v.records[i].Token[:], challenge, resp)
 		}
 	}
 	return nil, fmt.Errorf("%w: challenge-response mismatch", ErrAuthFailed)
 }
 
-// TokenHash returns the SHA256 hex digest of the newest (active) token.
+// TokenHash returns the SHA256 hex digest of the newest unexpired token (or the newest stored token).
 func (v *MultiChallengeVerifier) TokenHash() string {
-	h := sha256.Sum256(v.tokens[len(v.tokens)-1][:])
+	now := time.Now()
+	for i := len(v.records) - 1; i >= 0; i-- {
+		if v.records[i].isValidAt(now) {
+			h := sha256.Sum256(v.records[i].Token[:])
+			return hex.EncodeToString(h[:])
+		}
+	}
+	h := sha256.Sum256(v.records[len(v.records)-1].Token[:])
 	return hex.EncodeToString(h[:])
 }

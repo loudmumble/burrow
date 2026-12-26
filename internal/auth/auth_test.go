@@ -311,3 +311,78 @@ func TestMultiTokenVerifier(t *testing.T) {
 		t.Errorf("Verify succeeded with invalid token")
 	}
 }
+
+func TestExpiringMultiChallengeVerifierEnforcesExpiry(t *testing.T) {
+	oldTok, _ := GenerateToken()
+	newTok, _ := GenerateToken()
+
+	v, err := NewExpiringMultiChallengeVerifier([]TokenRecord{
+		{Token: oldTok, ExpiresAt: time.Now().Add(150 * time.Millisecond)},
+		{Token: newTok, ExpiresAt: time.Now().Add(time.Hour)},
+	})
+	if err != nil {
+		t.Fatalf("NewExpiringMultiChallengeVerifier: %v", err)
+	}
+
+	tryAuth := func(tok [TokenLen]byte) error {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := v.VerifyBinding(server)
+			errCh <- err
+		}()
+		challenge := make([]byte, ChallengeLen)
+		if _, err := io.ReadFull(client, challenge); err != nil {
+			return err
+		}
+		if _, err := client.Write(Response(tok[:], challenge)); err != nil {
+			return err
+		}
+		return <-errCh
+	}
+
+	if err := tryAuth(oldTok); err != nil {
+		t.Fatalf("old token should succeed before grace expiry: %v", err)
+	}
+	if err := tryAuth(newTok); err != nil {
+		t.Fatalf("new token should succeed: %v", err)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+
+	if err := tryAuth(oldTok); err == nil {
+		t.Fatal("expired old token was accepted by live verifier after grace deadline")
+	}
+	if err := tryAuth(newTok); err != nil {
+		t.Fatalf("new token should still succeed after old token expiry: %v", err)
+	}
+}
+
+func TestLoadOrGenerateTokenRecordsPreservesRotatingPair(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-token.bin")
+	t1, err := LoadOrGenerateToken(path)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateToken: %v", err)
+	}
+	t2, err := RotateToken(path, time.Hour)
+	if err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+
+	records, err := LoadOrGenerateTokenRecords(path)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateTokenRecords: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("expected 2 valid records during grace period, got %d", len(records))
+	}
+	if !bytes.Equal(records[0].Token[:], t1[:]) || !bytes.Equal(records[1].Token[:], t2[:]) {
+		t.Fatal("records did not preserve [old, new] rotating pair")
+	}
+	if records[0].ExpiresAt.IsZero() || records[1].ExpiresAt.IsZero() {
+		t.Fatal("expected non-zero ExpiresAt timestamps on loaded records")
+	}
+}
+

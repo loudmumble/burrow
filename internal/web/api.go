@@ -1399,12 +1399,12 @@ func (h *apiHandler) genPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tokenPath := filepath.Join(h.certDir, "auth-token.bin")
-	token, tokenErr := auth.LoadOrGenerateToken(tokenPath)
+	records, tokenErr := auth.LoadOrGenerateTokenRecords(tokenPath)
 	if tokenErr != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("load token: %v", tokenErr))
 		return
 	}
-	challengeVerifier, cvErr := auth.NewChallengeVerifier(token[:])
+	challengeVerifier, cvErr := auth.NewExpiringMultiChallengeVerifier(records)
 	if cvErr != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("create verifier: %v", cvErr))
 		return

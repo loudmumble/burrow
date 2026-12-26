@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
@@ -409,20 +410,43 @@ func TestSmoke_DNS_E2ECrypto(t *testing.T) {
 	sessionsURL := fmt.Sprintf("https://127.0.0.1:%d/api/sessions", webuiPort)
 
 	// Unauthenticated DNS agent without --token must be rejected.
+	var unauthStderr bytes.Buffer
 	unauthAgent := exec.Command(binary, "agent",
 		"-t", "dns",
 		"-c", fmt.Sprintf("127.0.0.1:%d", dnsPort),
 	)
 	unauthAgent.Env = append(os.Environ(), "HOME="+homeDir)
+	unauthAgent.Stderr = &unauthStderr
 	if err := unauthAgent.Start(); err != nil {
 		t.Fatalf("start unauth DNS agent: %v", err)
 	}
-	time.Sleep(1500 * time.Millisecond)
+
+	var observedRegistration string
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest("GET", sessionsURL, nil)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		resp, err := client.Do(req)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			trimmed := strings.TrimSpace(string(body))
+			if trimmed != "[]" && strings.Contains(trimmed, `"id":"`) {
+				observedRegistration = trimmed
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
 	_ = unauthAgent.Process.Kill()
 	_ = unauthAgent.Wait()
 
-	if sessions := waitForSessions(t, client, sessionsURL, testToken, 0, 2*time.Second); sessions != "[]" {
-		t.Fatalf("unauthenticated DNS agent should not have registered, got: %s", sessions)
+	if observedRegistration != "" {
+		t.Fatalf("unauthenticated DNS agent should not have registered, got: %s", observedRegistration)
+	}
+	if !strings.Contains(unauthStderr.String(), "authenticated e2e encryption requires an auth token") {
+		t.Fatalf("expected unauthenticated DNS agent to attempt auth and fail, stderr=%q", unauthStderr.String())
 	}
 
 	agentCmd := exec.Command(binary, "agent",
