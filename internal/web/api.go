@@ -1454,6 +1454,11 @@ func (h *apiHandler) removeListener(w http.ResponseWriter, r *http.Request) {
 
 // rotateToken handles POST /api/auth/rotate — rotates the auth token with a 24h grace period.
 func (h *apiHandler) rotateToken(w http.ResponseWriter, r *http.Request) {
+	me := operatorFromRequest(r)
+	if !me.Role.IsAdmin() {
+		writeError(w, http.StatusForbidden, "admin role required to rotate auth token")
+		return
+	}
 	if h.listenerMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "listener manager not available")
 		return

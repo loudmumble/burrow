@@ -514,10 +514,11 @@ func runServer(cmd *cobra.Command, _ []string) {
 		lm.EnableMTLS(ca, cv, tokenPath)
 		useMTLS = true
 		fmt.Fprintf(serverLog, "[*] mTLS enabled at startup (CA: %s)\n", caPath)
-	} else if !noTLS && certDir != "" {
+	} else if !noTLS && certDir != "" && (transportName == "dns" || transportName == "doh" || transportName == "icmp") {
 		// Authenticated E2E encryption on cleartext transports (DNS/DoH/ICMP)
 		// requires a challenge-response verifier bound to the shared token.
-		// Configure it at startup without forcing mTLS on TLS listeners.
+		// Configure it at startup without forcing mTLS on TLS listeners or
+		// adding a token-store dependency to TLS-only deployments.
 		if mkErr := os.MkdirAll(certDir, 0700); mkErr != nil {
 			fmt.Fprintf(os.Stderr, "[!] Failed to create cert directory %s: %v\n", certDir, mkErr)
 			os.Exit(1)
@@ -534,9 +535,7 @@ func runServer(cmd *cobra.Command, _ []string) {
 			os.Exit(1)
 		}
 		lm.SetTokenVerifier(cv, tokenPath)
-		if transportName == "dns" || transportName == "doh" || transportName == "icmp" {
-			fmt.Fprintf(serverLog, "[*] Cleartext E2E auth enabled (token: %s)\n", tokenPath)
-		}
+		fmt.Fprintf(serverLog, "[*] Cleartext E2E auth enabled (token: %s)\n", tokenPath)
 	}
 
 	useTLS := tlsCfg != nil

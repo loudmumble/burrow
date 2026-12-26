@@ -350,20 +350,16 @@ func (m *Manager) RotateToken(gracePeriod time.Duration) error {
 		return fmt.Errorf("token path not set — mTLS not enabled")
 	}
 
-	records, err := auth.PrepareTokenRotation(m.tokenPath, gracePeriod)
-	if err != nil {
+	var newCV *auth.MultiChallengeVerifier
+	if _, err := auth.RotateTokenWithCommit(m.tokenPath, gracePeriod, func(records []auth.TokenRecord) error {
+		var cvErr error
+		newCV, cvErr = auth.NewExpiringMultiChallengeVerifier(records)
+		if cvErr != nil {
+			return fmt.Errorf("create multi-challenge verifier: %w", cvErr)
+		}
+		return nil
+	}); err != nil {
 		return fmt.Errorf("rotate token: %w", err)
-	}
-
-	// Build the live expiring verifier before modifying disk so any construction
-	// error leaves both disk and live admission unchanged.
-	newCV, err := auth.NewExpiringMultiChallengeVerifier(records)
-	if err != nil {
-		return fmt.Errorf("create multi-challenge verifier: %w", err)
-	}
-
-	if err := auth.WriteTokenRecordsAtomic(m.tokenPath, records); err != nil {
-		return fmt.Errorf("save rotated token: %w", err)
 	}
 
 	m.installVerifierLocked(newCV)
