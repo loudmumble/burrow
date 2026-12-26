@@ -36,6 +36,8 @@ auto_bind:                  # Auto-start services when an agent connects
   - transport: "raw"        # Only for raw transport agents
     action: "rsocks5"       # Start reverse SOCKS5 on agent
     listen: "0.0.0.0:1080"
+    username: "operator"    # Required with password for non-loopback reverse SOCKS5
+    password: "strong-password"
 ```
 
 ## Agent Configuration
@@ -94,4 +96,6 @@ Auto-bind rules are specified under `auto_bind` in the server config. Each rule 
 | `action` | Yes | `socks5`, `tun`, `rsocks5` | Service to start |
 | `transport` | No | `raw`, `ws`, `dns`, `icmp`, `http`, `grpc`, `quic`, `relay`, empty | Only match agents using this transport. Empty matches all |
 | `listen` | No | `host:port` | Listen address for SOCKS5/rsocks5 |
+| `username` | No | string | SOCKS5 username; required with `password` for non-loopback rsocks5 |
+| `password` | No | string | SOCKS5 password; required with `username` for non-loopback rsocks5 |
 | `routes_from_agent` | No | `true`, `false` | For `tun`: auto-add agent IPs as /32 routes |

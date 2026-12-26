@@ -22,6 +22,7 @@ import (
 	"github.com/loudmumble/burrow/internal/httptunnel"
 	"github.com/loudmumble/burrow/internal/operator"
 	"github.com/loudmumble/burrow/internal/protocol"
+	"github.com/loudmumble/burrow/internal/proxy"
 )
 
 // SessionInfo describes an agent session for the dashboard.
@@ -140,6 +141,7 @@ type SessionProvider interface {
 	IsReverseSOCKS5Active(sessionID string) bool
 	ReverseSOCKS5Addr(sessionID string) string
 	SendSOCKS5Start(sessionID, listenAddr string) error
+	SendSOCKS5StartWithAuth(sessionID, listenAddr, username, password string) error
 	SendSOCKS5Stop(sessionID string) error
 	KillAgent(sessionID string) error
 	KillSession(sessionID string) error
@@ -906,17 +908,23 @@ func (h *apiHandler) startReverseSOCKS5(w http.ResponseWriter, r *http.Request) 
 	id := r.PathValue("id")
 
 	var req struct {
-		Listen string `json:"listen"`
+		Listen   string `json:"listen"`
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	if req.Listen == "" {
-		req.Listen = "0.0.0.0:1080"
+		req.Listen = "127.0.0.1:1080"
+	}
+	if err := proxy.ValidateSOCKS5ListenAuth(req.Listen, req.Username, req.Password); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
-	if err := h.provider.SendSOCKS5Start(id, req.Listen); err != nil {
+	if err := h.provider.SendSOCKS5StartWithAuth(id, req.Listen, req.Username, req.Password); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

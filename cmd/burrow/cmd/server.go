@@ -707,9 +707,9 @@ func handleAgentConn(conn net.Conn, mgr *session.Manager, lm *listenmgr.Manager,
 				case "rsocks5":
 					listen := rule.Listen
 					if listen == "" {
-						listen = "0.0.0.0:1080"
+						listen = "127.0.0.1:1080"
 					}
-					if err := mgr.SendSOCKS5Start(sessionID, listen); err != nil {
+					if err := mgr.SendSOCKS5StartWithAuth(sessionID, listen, rule.Username, rule.Password); err != nil {
 						fmt.Fprintf(serverErrLog, "[!] Auto-bind: failed to start reverse SOCKS5 on %s for session %s: %v\n", listen, sessionID, err)
 					} else {
 						fmt.Fprintf(serverLog, "[*] Auto-bind: requested reverse SOCKS5 on %s for session %s\n", listen, sessionID)
