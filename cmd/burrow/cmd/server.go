@@ -647,8 +647,30 @@ func handleAgentConn(conn net.Conn, mgr *session.Manager, lm *listenmgr.Manager,
 	fmt.Fprintf(serverLog, "[*] New agent connection from %s\n", conn.RemoteAddr())
 	relay.TuneConn(conn) // TCP_NODELAY on the transport — critical for interactive shells
 
-	// App-layer auth for transports that can't use TLS client certs.
-	if err := verifier.Verify(conn); err != nil {
+	isCleartextTransport := transportName == "dns" || transportName == "doh" || transportName == "icmp"
+	useAuthenticatedEncryption := !noTLS && isCleartextTransport
+
+	// Encrypted cleartext transports must carry the selected token and verified
+	// challenge transcript into the key exchange. Other transports retain their
+	// existing verifier behavior.
+	var sessionBinding *auth.SessionBinding
+	if useAuthenticatedEncryption {
+		bindingVerifier, ok := verifier.(auth.BindingVerifier)
+		if !ok {
+			fmt.Fprintf(serverErrLog, "[!] Auth failed from %s: authenticated e2e encryption is not configured\n", conn.RemoteAddr())
+			return
+		}
+		var err error
+		sessionBinding, err = bindingVerifier.VerifyBinding(conn)
+		if err != nil {
+			fmt.Fprintf(serverErrLog, "[!] Auth failed from %s: %v\n", conn.RemoteAddr(), err)
+			return
+		}
+		if sessionBinding == nil {
+			fmt.Fprintf(serverErrLog, "[!] Auth failed from %s: verifier returned no session binding\n", conn.RemoteAddr())
+			return
+		}
+	} else if err := verifier.Verify(conn); err != nil {
 		fmt.Fprintf(serverErrLog, "[!] Auth failed from %s: %v\n", conn.RemoteAddr(), err)
 		return
 	}
@@ -658,10 +680,15 @@ func handleAgentConn(conn net.Conn, mgr *session.Manager, lm *listenmgr.Manager,
 		return
 	}
 
-	// Wrap cleartext transports (DNS/DoH/ICMP) with E2E ChaCha20-Poly1305
-	// encryption unless --no-tls was explicitly requested.
-	if !noTLS && (transportName == "dns" || transportName == "doh" || transportName == "icmp") {
-		encConn, err := burrowcrypto.WrapConn(conn, false, burrowcrypto.ChaCha20Poly1305)
+	if useAuthenticatedEncryption {
+		encConn, err := burrowcrypto.WrapConn(
+			conn,
+			false,
+			burrowcrypto.ChaCha20Poly1305,
+			sessionBinding.PSK(),
+			sessionBinding.Transcript(),
+			transportName,
+		)
 		if err != nil {
 			fmt.Fprintf(serverErrLog, "[!] E2E crypto handshake failed from %s: %v\n", conn.RemoteAddr(), err)
 			return

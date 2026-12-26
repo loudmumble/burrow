@@ -571,6 +571,11 @@ func dialServer(ctx context.Context, addr, fingerprint string, noTLS bool, trans
 
 	// Challenge-response auth for non-TLS transports (DNS/DoH/ICMP).
 	isCleartextTransport := transportName == "dns" || transportName == "doh" || transportName == "icmp"
+	var sessionBinding *auth.SessionBinding
+	if isCleartextTransport && cfg.AuthToken == "" && !noTLS {
+		conn.Close()
+		return nil, errors.New("authenticated e2e encryption requires an auth token")
+	}
 	if isCleartextTransport && cfg.AuthToken != "" {
 		tokenBytes, err := encoding_base64.StdEncoding.DecodeString(cfg.AuthToken)
 		if err != nil || len(tokenBytes) != auth.TokenLen {
@@ -587,12 +592,24 @@ func dialServer(ctx context.Context, addr, fingerprint string, noTLS bool, trans
 			conn.Close()
 			return nil, fmt.Errorf("send auth response: %w", err)
 		}
+		sessionBinding, err = auth.NewSessionBinding(tokenBytes, challenge, resp)
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("prepare authenticated key exchange: %w", err)
+		}
 	}
 
-	// Wrap cleartext transports (DNS/DoH/ICMP) with E2E X25519 + ChaCha20-Poly1305
-	// frame encryption unless --no-tls was explicitly requested.
+	// Bind cleartext transports (DNS/DoH/ICMP) to the authenticated X25519
+	// exchange unless --no-tls was explicitly requested.
 	if isCleartextTransport && !noTLS {
-		encConn, encErr := burrowcrypto.WrapConn(conn, true, burrowcrypto.ChaCha20Poly1305)
+		encConn, encErr := burrowcrypto.WrapConn(
+			conn,
+			true,
+			burrowcrypto.ChaCha20Poly1305,
+			sessionBinding.PSK(),
+			sessionBinding.Transcript(),
+			transportName,
+		)
 		if encErr != nil {
 			conn.Close()
 			return nil, fmt.Errorf("e2e crypto handshake (%s): %w", transportName, encErr)

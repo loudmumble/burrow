@@ -9,6 +9,10 @@ import (
 	"testing"
 )
 
+func testHandshakeAuth() ([]byte, []byte) {
+	return bytes.Repeat([]byte{0x5a}, KeySize), []byte("verified-challenge-response")
+}
+
 func TestEncryptedConnBidirectional(t *testing.T) {
 	for _, suite := range []CipherSuite{ChaCha20Poly1305, AES256GCM} {
 		cRaw, sRaw := net.Pipe()
@@ -22,14 +26,15 @@ func TestEncryptedConnBidirectional(t *testing.T) {
 			sErr   error
 			wg     sync.WaitGroup
 		)
+		psk, transcript := testHandshakeAuth()
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			client, cErr = WrapConn(cRaw, true, suite)
+			client, cErr = WrapConn(cRaw, true, suite, psk, transcript, "test-transport")
 		}()
 		go func() {
 			defer wg.Done()
-			server, sErr = WrapConn(sRaw, false, suite)
+			server, sErr = WrapConn(sRaw, false, suite, psk, transcript, "test-transport")
 		}()
 		wg.Wait()
 		if cErr != nil || sErr != nil {
@@ -104,17 +109,129 @@ func TestEncryptedConnSuiteMismatch(t *testing.T) {
 
 	var cErr, sErr error
 	var wg sync.WaitGroup
+	psk, transcript := testHandshakeAuth()
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, cErr = WrapConn(cRaw, true, ChaCha20Poly1305)
+		_, cErr = WrapConn(cRaw, true, ChaCha20Poly1305, psk, transcript, "test-transport")
 	}()
 	go func() {
 		defer wg.Done()
-		_, sErr = WrapConn(sRaw, false, AES256GCM)
+		_, sErr = WrapConn(sRaw, false, AES256GCM, psk, transcript, "test-transport")
 	}()
 	wg.Wait()
 	if cErr == nil || sErr == nil {
 		t.Fatalf("expected suite mismatch error on both sides: client=%v server=%v", cErr, sErr)
+	}
+}
+
+func TestEncryptedConnTransportContextMismatch(t *testing.T) {
+	cRaw, sRaw := net.Pipe()
+	defer cRaw.Close()
+	defer sRaw.Close()
+
+	psk, transcript := testHandshakeAuth()
+	var cErr, sErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, cErr = WrapConn(cRaw, true, ChaCha20Poly1305, psk, transcript, "dns")
+	}()
+	go func() {
+		defer wg.Done()
+		_, sErr = WrapConn(sRaw, false, ChaCha20Poly1305, psk, transcript, "icmp")
+	}()
+	wg.Wait()
+	if cErr == nil || sErr == nil {
+		t.Fatalf("expected transport context mismatch on both sides: client=%v server=%v", cErr, sErr)
+	}
+}
+
+func TestEncryptedConnDoHUsesDNSWireContext(t *testing.T) {
+	cRaw, sRaw := net.Pipe()
+	defer cRaw.Close()
+	defer sRaw.Close()
+
+	psk, transcript := testHandshakeAuth()
+	var cErr, sErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, cErr = WrapConn(cRaw, true, ChaCha20Poly1305, psk, transcript, "doh")
+	}()
+	go func() {
+		defer wg.Done()
+		_, sErr = WrapConn(sRaw, false, ChaCha20Poly1305, psk, transcript, "dns")
+	}()
+	wg.Wait()
+	if cErr != nil || sErr != nil {
+		t.Fatalf("DoH/DNS wire context handshake failed: client=%v server=%v", cErr, sErr)
+	}
+}
+
+func TestEncryptedConnRejectsSplitHandshake(t *testing.T) {
+	clientRaw, clientMITM := net.Pipe()
+	serverRaw, serverMITM := net.Pipe()
+	defer clientRaw.Close()
+	defer clientMITM.Close()
+	defer serverRaw.Close()
+	defer serverMITM.Close()
+
+	psk, transcript := testHandshakeAuth()
+	errCh := make(chan error, 2)
+	go func() {
+		_, err := WrapConn(clientRaw, true, ChaCha20Poly1305, psk, transcript, "dns")
+		errCh <- err
+	}()
+	go func() {
+		_, err := WrapConn(serverRaw, false, ChaCha20Poly1305, psk, transcript, "dns")
+		errCh <- err
+	}()
+
+	var clientHello, serverHello [connHandshakeSize]byte
+	if _, err := io.ReadFull(clientMITM, clientHello[:]); err != nil {
+		t.Fatalf("read client hello: %v", err)
+	}
+	if _, err := io.ReadFull(serverMITM, serverHello[:]); err != nil {
+		t.Fatalf("read server hello: %v", err)
+	}
+
+	clientFacingKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate client-facing key: %v", err)
+	}
+	serverFacingKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate server-facing key: %v", err)
+	}
+	clientPeerHello := serverHello
+	copy(clientPeerHello[5:], clientFacingKey.Public[:])
+	serverPeerHello := clientHello
+	copy(serverPeerHello[5:], serverFacingKey.Public[:])
+	if _, err := clientMITM.Write(clientPeerHello[:]); err != nil {
+		t.Fatalf("write substituted client peer hello: %v", err)
+	}
+	if _, err := serverMITM.Write(serverPeerHello[:]); err != nil {
+		t.Fatalf("write substituted server peer hello: %v", err)
+	}
+
+	var clientConfirmation, serverConfirmation [confirmationSize]byte
+	if _, err := io.ReadFull(clientMITM, clientConfirmation[:]); err != nil {
+		t.Fatalf("read client confirmation: %v", err)
+	}
+	if _, err := io.ReadFull(serverMITM, serverConfirmation[:]); err != nil {
+		t.Fatalf("read server confirmation: %v", err)
+	}
+	if _, err := clientMITM.Write(serverConfirmation[:]); err != nil {
+		t.Fatalf("relay server confirmation: %v", err)
+	}
+	if _, err := serverMITM.Write(clientConfirmation[:]); err != nil {
+		t.Fatalf("relay client confirmation: %v", err)
+	}
+
+	if firstErr, secondErr := <-errCh, <-errCh; firstErr == nil || secondErr == nil {
+		t.Fatalf("split handshake unexpectedly succeeded: first=%v second=%v", firstErr, secondErr)
 	}
 }

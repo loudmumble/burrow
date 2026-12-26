@@ -200,6 +200,86 @@ func TestChallengeVerifier(t *testing.T) {
 	server.Close()
 }
 
+func TestChallengeVerifierBinding(t *testing.T) {
+	tok, _ := GenerateToken()
+	v, err := NewChallengeVerifier(tok[:])
+	if err != nil {
+		t.Fatalf("NewChallengeVerifier: %v", err)
+	}
+
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	type result struct {
+		binding *SessionBinding
+		err     error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		binding, err := v.VerifyBinding(server)
+		resultCh <- result{binding: binding, err: err}
+	}()
+
+	challenge := make([]byte, ChallengeLen)
+	if _, err := io.ReadFull(client, challenge); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	response := Response(tok[:], challenge)
+	if _, err := client.Write(response); err != nil {
+		t.Fatalf("write response: %v", err)
+	}
+
+	result := <-resultCh
+	if result.err != nil {
+		t.Fatalf("VerifyBinding: %v", result.err)
+	}
+	if !bytes.Equal(result.binding.PSK(), tok[:]) {
+		t.Fatal("binding did not retain the verified token")
+	}
+	wantTranscript := append(append([]byte(nil), challenge...), response...)
+	if !bytes.Equal(result.binding.Transcript(), wantTranscript) {
+		t.Fatal("binding did not retain the verified challenge-response transcript")
+	}
+}
+
+func TestMultiChallengeVerifierBindingSelectsMatchingToken(t *testing.T) {
+	tok1, _ := GenerateToken()
+	tok2, _ := GenerateToken()
+	v, err := NewMultiChallengeVerifier([][TokenLen]byte{tok1, tok2})
+	if err != nil {
+		t.Fatalf("NewMultiChallengeVerifier: %v", err)
+	}
+
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	type result struct {
+		binding *SessionBinding
+		err     error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		binding, err := v.VerifyBinding(server)
+		resultCh <- result{binding: binding, err: err}
+	}()
+
+	challenge := make([]byte, ChallengeLen)
+	if _, err := io.ReadFull(client, challenge); err != nil {
+		t.Fatalf("read challenge: %v", err)
+	}
+	if _, err := client.Write(Response(tok1[:], challenge)); err != nil {
+		t.Fatalf("write response: %v", err)
+	}
+
+	result := <-resultCh
+	if result.err != nil {
+		t.Fatalf("VerifyBinding: %v", result.err)
+	}
+	if !bytes.Equal(result.binding.PSK(), tok1[:]) {
+		t.Fatal("binding did not select the token that authenticated the response")
+	}
+}
+
 func TestMultiTokenVerifier(t *testing.T) {
 	tok1, _ := GenerateToken()
 	tok2, _ := GenerateToken()

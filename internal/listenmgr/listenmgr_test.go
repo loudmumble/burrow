@@ -130,12 +130,15 @@ func TestManagerMTLSRefreshAndTokenRotation(t *testing.T) {
 		t.Fatalf("expected listener upgraded to mTLS, got %+v", listeners)
 	}
 
-	// Verify DNS/ICMP return active verifier while TLS transports return NullVerifier.
+	// Verify DNS/DoH/ICMP return active verifier while TLS transports return NullVerifier.
 	if _, isNull := mgr.GetVerifier("raw").(auth.NullVerifier); !isNull {
 		t.Fatal("expected NullVerifier for TLS transport raw")
 	}
 	if _, isNull := mgr.GetVerifier("dns").(auth.NullVerifier); isNull {
 		t.Fatal("expected non-null verifier for dns after EnableMTLS")
+	}
+	if _, isNull := mgr.GetVerifier("doh").(auth.NullVerifier); isNull {
+		t.Fatal("expected non-null verifier for doh after EnableMTLS")
 	}
 
 	// RotateToken multiple times and verify verifiers slice remains capped at 2.
