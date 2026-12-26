@@ -75,7 +75,7 @@ func (m *Manager) ServerTLSConfig() *tls.Config {
 }
 
 // EnableMTLS activates mutual TLS using the provided CA bundle and sets the
-// app-layer token verifier for DNS/ICMP transports. Idempotent — safe to call
+// app-layer token verifier for DNS/DoH/ICMP transports. Idempotent — safe to call
 // on every payload generation; subsequent calls ADD to the verifier list for
 // rotation support (capped at 2 entries to prevent unbounded growth).
 // tokenPath is the path to auth-token.bin for rotation.
@@ -107,7 +107,7 @@ func (m *Manager) EnableMTLS(ca *certgen.CABundle, tokenVerifier auth.Verifier, 
 
 // GetVerifier returns the appropriate auth.Verifier for the given transport.
 // TLS transports use NullVerifier (client cert auth at TLS layer).
-// DNS/ICMP return a verifier that accepts ANY active token (for rotation support).
+// DNS/DoH/ICMP return a verifier that accepts ANY active token (for rotation support).
 func (m *Manager) GetVerifier(transportName string) auth.Verifier {
 	m.cfgMu.RLock()
 	defer m.cfgMu.RUnlock()
@@ -115,7 +115,7 @@ func (m *Manager) GetVerifier(transportName string) auth.Verifier {
 		return auth.NullVerifier{}
 	}
 	switch transportName {
-	case "dns", "icmp":
+	case "dns", "doh", "icmp":
 		if len(m.verifiers) == 1 {
 			return m.verifiers[0]
 		}

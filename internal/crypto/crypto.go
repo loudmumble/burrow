@@ -123,6 +123,57 @@ func DeriveDirectionalKeys(privateKey, peerPublicKey [KeySize]byte, isInitiator 
 	return s2c, c2s, nil
 }
 
+type authenticatedDirectionalKeys struct {
+	sendTraffic      [KeySize]byte
+	recvTraffic      [KeySize]byte
+	sendConfirmation [KeySize]byte
+	recvConfirmation [KeySize]byte
+}
+
+func deriveAuthenticatedDirectionalKeys(privateKey, peerPublicKey [KeySize]byte, isInitiator bool, psk []byte, transcriptHash [sha256.Size]byte) (authenticatedDirectionalKeys, error) {
+	var keys authenticatedDirectionalKeys
+	shared, err := curve25519.X25519(privateKey[:], peerPublicKey[:])
+	if err != nil {
+		return keys, fmt.Errorf("ECDH exchange: %w", err)
+	}
+
+	derive := func(label string, out *[KeySize]byte) error {
+		info := make([]byte, 0, len(label)+len(transcriptHash))
+		info = append(info, "burrow-ake-v2/"...)
+		info = append(info, label...)
+		info = append(info, transcriptHash[:]...)
+		if _, err := io.ReadFull(hkdf.New(sha256.New, shared, psk, info), out[:]); err != nil {
+			return fmt.Errorf("HKDF derive %s: %w", label, err)
+		}
+		return nil
+	}
+
+	var c2sTraffic, s2cTraffic, c2sConfirmation, s2cConfirmation [KeySize]byte
+	for label, out := range map[string]*[KeySize]byte{
+		"c2s-traffic":      &c2sTraffic,
+		"s2c-traffic":      &s2cTraffic,
+		"c2s-confirmation": &c2sConfirmation,
+		"s2c-confirmation": &s2cConfirmation,
+	} {
+		if err := derive(label, out); err != nil {
+			return keys, err
+		}
+	}
+
+	if isInitiator {
+		keys.sendTraffic = c2sTraffic
+		keys.recvTraffic = s2cTraffic
+		keys.sendConfirmation = c2sConfirmation
+		keys.recvConfirmation = s2cConfirmation
+	} else {
+		keys.sendTraffic = s2cTraffic
+		keys.recvTraffic = c2sTraffic
+		keys.sendConfirmation = s2cConfirmation
+		keys.recvConfirmation = c2sConfirmation
+	}
+	return keys, nil
+}
+
 // newAEAD creates an AEAD cipher from the given key and suite.
 func newAEAD(key [KeySize]byte, suite CipherSuite) (cipher.AEAD, error) {
 	switch suite {
@@ -284,6 +335,25 @@ func (s *Session) SetPeerPublicKeyDirectional(peerPub [KeySize]byte, isInitiator
 	s.sendCounter.Store(0)
 	s.recvCounter.Store(0)
 	return nil
+}
+
+func (s *Session) setPeerPublicKeyAuthenticated(peerPub [KeySize]byte, isInitiator bool, psk []byte, transcriptHash [sha256.Size]byte) (sendConfirmation, recvConfirmation [KeySize]byte, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	keys, err := deriveAuthenticatedDirectionalKeys(s.localKey.Private, peerPub, isInitiator, psk, transcriptHash)
+	if err != nil {
+		return sendConfirmation, recvConfirmation, err
+	}
+	s.peerPublic = peerPub
+	s.hasPeer = true
+	s.sendKey = keys.sendTraffic
+	s.recvKey = keys.recvTraffic
+	s.hasShared = true
+	s.keyCreated = time.Now()
+	s.sendCounter.Store(0)
+	s.recvCounter.Store(0)
+	return keys.sendConfirmation, keys.recvConfirmation, nil
 }
 
 // Encrypt encrypts plaintext with the session's send key, auto-incrementing the counter.

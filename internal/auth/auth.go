@@ -41,6 +41,59 @@ type Verifier interface {
 	TokenHash() string // SHA256 hex of auth token; empty for NullVerifier
 }
 
+// BindingVerifier authenticates a connection and returns the verified secret
+// and challenge transcript for binding a subsequent encrypted key exchange.
+type BindingVerifier interface {
+	Verifier
+	VerifyBinding(conn net.Conn) (*SessionBinding, error)
+}
+
+// SessionBinding contains the authenticated material needed to bind an
+// encrypted key exchange to the challenge-response authentication.
+type SessionBinding struct {
+	psk        [TokenLen]byte
+	transcript [ChallengeLen + HMACLen]byte
+}
+
+// NewSessionBinding validates and copies a challenge-response transcript.
+func NewSessionBinding(token, challenge, response []byte) (*SessionBinding, error) {
+	if len(token) != TokenLen {
+		return nil, fmt.Errorf("auth token must be %d bytes, got %d", TokenLen, len(token))
+	}
+	if len(challenge) != ChallengeLen {
+		return nil, fmt.Errorf("auth challenge must be %d bytes, got %d", ChallengeLen, len(challenge))
+	}
+	if len(response) != HMACLen || !hmac.Equal(response, Response(token, challenge)) {
+		return nil, fmt.Errorf("%w: invalid challenge-response transcript", ErrAuthFailed)
+	}
+
+	binding := &SessionBinding{}
+	copy(binding.psk[:], token)
+	copy(binding.transcript[:ChallengeLen], challenge)
+	copy(binding.transcript[ChallengeLen:], response)
+	return binding, nil
+}
+
+// PSK returns a copy of the authenticated pre-shared key.
+func (b *SessionBinding) PSK() []byte {
+	if b == nil {
+		return nil
+	}
+	psk := make([]byte, TokenLen)
+	copy(psk, b.psk[:])
+	return psk
+}
+
+// Transcript returns a copy of the verified challenge-response transcript.
+func (b *SessionBinding) Transcript() []byte {
+	if b == nil {
+		return nil
+	}
+	transcript := make([]byte, len(b.transcript))
+	copy(transcript, b.transcript[:])
+	return transcript
+}
+
 // NullVerifier accepts all connections without any check. Used for TLS transports
 // where client certificates handle authentication at the TLS layer.
 type NullVerifier struct{}
@@ -124,26 +177,32 @@ func NewChallengeVerifier(token []byte) (*ChallengeVerifier, error) {
 
 // Verify sends a random challenge, reads the HMAC response, and verifies it.
 func (v *ChallengeVerifier) Verify(conn net.Conn) error {
+	_, err := v.VerifyBinding(conn)
+	return err
+}
+
+// VerifyBinding verifies the response and returns the authenticated transcript.
+func (v *ChallengeVerifier) VerifyBinding(conn net.Conn) (*SessionBinding, error) {
 	if v.timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(v.timeout))
 		defer conn.SetDeadline(time.Time{}) //nolint:errcheck
 	}
 	challenge := make([]byte, ChallengeLen)
 	if _, err := rand.Read(challenge); err != nil {
-		return fmt.Errorf("%w: generate challenge: %v", ErrAuthFailed, err)
+		return nil, fmt.Errorf("%w: generate challenge: %v", ErrAuthFailed, err)
 	}
 	if _, err := conn.Write(challenge); err != nil {
-		return fmt.Errorf("%w: send challenge: %v", ErrAuthFailed, err)
+		return nil, fmt.Errorf("%w: send challenge: %v", ErrAuthFailed, err)
 	}
 	resp := make([]byte, HMACLen)
 	if _, err := io.ReadFull(conn, resp); err != nil {
-		return fmt.Errorf("%w: read response: %v", ErrAuthFailed, err)
+		return nil, fmt.Errorf("%w: read response: %v", ErrAuthFailed, err)
 	}
 	expected := hmacSHA256(v.token[:], challenge)
 	if !hmac.Equal(resp, expected) {
-		return fmt.Errorf("%w: challenge-response mismatch", ErrAuthFailed)
+		return nil, fmt.Errorf("%w: challenge-response mismatch", ErrAuthFailed)
 	}
-	return nil
+	return NewSessionBinding(v.token[:], challenge, resp)
 }
 
 // TokenHash returns the SHA256 hex digest of the stored token.
@@ -377,28 +436,34 @@ func NewMultiChallengeVerifier(tokens [][TokenLen]byte) (*MultiChallengeVerifier
 
 // Verify sends a random challenge, reads the HMAC response, and verifies it against any stored token.
 func (v *MultiChallengeVerifier) Verify(conn net.Conn) error {
+	_, err := v.VerifyBinding(conn)
+	return err
+}
+
+// VerifyBinding verifies the response and returns the matching token and transcript.
+func (v *MultiChallengeVerifier) VerifyBinding(conn net.Conn) (*SessionBinding, error) {
 	if v.timeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(v.timeout))
 		defer conn.SetDeadline(time.Time{}) //nolint:errcheck
 	}
 	challenge := make([]byte, ChallengeLen)
 	if _, err := rand.Read(challenge); err != nil {
-		return fmt.Errorf("%w: generate challenge: %v", ErrAuthFailed, err)
+		return nil, fmt.Errorf("%w: generate challenge: %v", ErrAuthFailed, err)
 	}
 	if _, err := conn.Write(challenge); err != nil {
-		return fmt.Errorf("%w: send challenge: %v", ErrAuthFailed, err)
+		return nil, fmt.Errorf("%w: send challenge: %v", ErrAuthFailed, err)
 	}
 	resp := make([]byte, HMACLen)
 	if _, err := io.ReadFull(conn, resp); err != nil {
-		return fmt.Errorf("%w: read response: %v", ErrAuthFailed, err)
+		return nil, fmt.Errorf("%w: read response: %v", ErrAuthFailed, err)
 	}
 	for i := range v.tokens {
 		expected := hmacSHA256(v.tokens[i][:], challenge)
 		if hmac.Equal(resp, expected) {
-			return nil
+			return NewSessionBinding(v.tokens[i][:], challenge, resp)
 		}
 	}
-	return fmt.Errorf("%w: challenge-response mismatch", ErrAuthFailed)
+	return nil, fmt.Errorf("%w: challenge-response mismatch", ErrAuthFailed)
 }
 
 // TokenHash returns the SHA256 hex digest of the newest (active) token.
