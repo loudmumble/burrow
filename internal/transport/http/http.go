@@ -574,6 +574,10 @@ func (t *HTTPTransport) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Server-side conn: reads from clientToServer, writes to serverToClient.
 	srvConn := newStreamConn(streamID, clientToServer, serverToClient, localAddr, remoteAddr)
 	srvConn.onClose = func() { t.streams.Delete(streamID) }
+	var acceptedConn net.Conn = srvConn
+	if r.TLS != nil {
+		acceptedConn = transport.WithAuthenticatedIdentity(srvConn, transport.VerifiedClientIdentity(*r.TLS))
+	}
 
 	// Store both channels and the server conn for the HTTP handlers.
 	t.streams.Store(streamID, &serverStream{
@@ -589,7 +593,7 @@ func (t *HTTPTransport) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Enqueue the server-side conn for Accept().
 	select {
-	case t.connCh <- srvConn:
+	case t.connCh <- acceptedConn:
 	case <-srvCtx.Done():
 		srvConn.Close()
 	}

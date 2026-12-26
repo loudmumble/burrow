@@ -51,18 +51,19 @@ type Info struct {
 	NumCPU          int       `json:"num_cpu,omitempty"`
 	Debugged        bool      `json:"debugged,omitempty"`
 	ParentSessionID string    `json:"parent_session_id,omitempty"`
-	TokenHash       string    `json:"-"` // SHA256 hex of auth token (not JSON-exported)
+	CredentialID    string    `json:"-"` // identity derived from a TLS-verified client certificate
 }
 
-// Identity returns a composite key: hostname + optional parent session + optional token hash.
-// Including ParentSessionID prevents a chained child agent on the same host from evicting its parent.
+// Identity returns the credential-bound reconnect key. Hostname is deliberately
+// excluded because it is self-asserted agent metadata. Including ParentSessionID
+// keeps chained sessions scoped to the relay connection that authenticated them.
 func (i *Info) Identity() string {
-	id := i.Hostname
+	if i.CredentialID == "" {
+		return ""
+	}
+	id := i.CredentialID
 	if i.ParentSessionID != "" {
 		id += "|p:" + i.ParentSessionID
-	}
-	if i.TokenHash != "" {
-		id += "|" + i.TokenHash
 	}
 	return id
 }
@@ -135,14 +136,14 @@ type Manager struct {
 	tunIface   *tun.Interface
 	tunSession string           // which session owns TUN
 	tunCancel  context.CancelFunc
-	tunPrevHostname string
+	tunPrevIdentity string
 	tunPrevRoutes   []string
 	tapIface        *tun.TAPInterface
 	tapSession      string // which session owns TAP
 	tapCancel       context.CancelFunc
 	tapAddr         string                         // assigned TAP IP (e.g. "10.10.10.200/24")
 	labels          map[string]string              // session ID -> user label
-	prevStates      map[string]*PrevSessionState   // hostname -> state to restore on reconnect
+	prevStates      map[string]*PrevSessionState   // verified credential identity -> reconnect state
 	scanResults     map[string][]*discovery.Target // session ID -> scan results
 	hostNotes       map[string]string              // "ip" -> user note
 
@@ -355,17 +356,19 @@ func (m *Manager) Remove(id string) {
 	ac := m.sessions[id]
 	m.mu.RUnlock()
 	if ownsTun && ac != nil {
-		// Save hostname and routes for TUN auto-restore on reconnect.
+		// Save identity-bound routes for TUN auto-restore on reconnect.
 		ac.mu.RLock()
 		prevRoutes := make([]string, 0, len(ac.routes))
 		for cidr := range ac.routes {
 			prevRoutes = append(prevRoutes, cidr)
 		}
 		ac.mu.RUnlock()
-		m.mu.Lock()
-		m.tunPrevHostname = ac.Info.Identity()
-		m.tunPrevRoutes = prevRoutes
-		m.mu.Unlock()
+		if identity := ac.Info.Identity(); identity != "" {
+			m.mu.Lock()
+			m.tunPrevIdentity = identity
+			m.tunPrevRoutes = prevRoutes
+			m.mu.Unlock()
+		}
 		_ = m.StopTun(id) // best-effort cleanup
 	} else if ownsTun {
 		_ = m.StopTun(id)
@@ -379,10 +382,10 @@ func (m *Manager) Remove(id string) {
 			prevRoutes = append(prevRoutes, cidr)
 		}
 		ac.mu.RUnlock()
-		if wasActive {
+		if identity := ac.Info.Identity(); wasActive && identity != "" {
 			m.mu.Lock()
-			if m.tunPrevHostname == "" {
-				m.tunPrevHostname = ac.Info.Identity()
+			if m.tunPrevIdentity == "" {
+				m.tunPrevIdentity = identity
 				m.tunPrevRoutes = prevRoutes
 			}
 			m.mu.Unlock()
@@ -423,7 +426,8 @@ func (m *Manager) Remove(id string) {
 		}
 		ac.mu.RUnlock()
 
-		if len(prevTunnels) > 0 || len(prevRoutes) > 0 || (ownsTap && tapAddr != "") || socksAddr != "" {
+		identity := ac.Info.Identity()
+		if identity != "" && (len(prevTunnels) > 0 || len(prevRoutes) > 0 || (ownsTap && tapAddr != "") || socksAddr != "") {
 			state := &PrevSessionState{
 				Tunnels:   prevTunnels,
 				Routes:    prevRoutes,
@@ -435,7 +439,7 @@ func (m *Manager) Remove(id string) {
 				state.TapAddr = tapAddr
 			}
 			m.mu.Lock()
-			m.prevStates[ac.Info.Identity()] = state
+			m.prevStates[identity] = state
 			m.mu.Unlock()
 		}
 	}
@@ -503,19 +507,19 @@ func (m *Manager) Remove(id string) {
 	m.auditLog(id, "session_disconnect", "reason=normal", true)
 }
 
-// WasTunActive returns whether TUN was active for the given hostname
-// before its session was removed.
-func (m *Manager) WasTunActive(hostname string) bool {
+// WasTunActive returns whether TUN was active for the verified credential
+// identity before its session was removed.
+func (m *Manager) WasTunActive(identity string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.tunPrevHostname == hostname
+	return identity != "" && m.tunPrevIdentity == identity
 }
 
 // ClearTunPrev clears the saved TUN auto-restore state.
 func (m *Manager) ClearTunPrev() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.tunPrevHostname = ""
+	m.tunPrevIdentity = ""
 	m.tunPrevRoutes = nil
 }
 
@@ -528,26 +532,35 @@ func (m *Manager) TunPrevRoutes() []string {
 	return cp
 }
 
-// PrevState returns the saved session state for a hostname, or nil if none exists.
-func (m *Manager) PrevState(hostname string) *PrevSessionState {
+// PrevState returns state saved for a verified credential identity.
+func (m *Manager) PrevState(identity string) *PrevSessionState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.prevStates[hostname]
+	if identity == "" {
+		return nil
+	}
+	return m.prevStates[identity]
 }
 
-// ClearPrevState removes saved session state for a hostname after successful restore.
-func (m *Manager) ClearPrevState(hostname string) {
+// ClearPrevState removes saved session state after successful restore.
+func (m *Manager) ClearPrevState(identity string) {
+	if identity == "" {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.prevStates, hostname)
+	delete(m.prevStates, identity)
 }
 
-// FindByHostname returns the session ID for a given hostname, if one exists.
-func (m *Manager) FindByHostname(hostname string) (string, bool) {
+// FindByIdentity returns the active session for a verified credential identity.
+func (m *Manager) FindByIdentity(identity string) (string, bool) {
+	if identity == "" {
+		return "", false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for id, ac := range m.sessions {
-		if ac.Info.Hostname == hostname {
+		if ac.Info.Identity() == identity {
 			return id, true
 		}
 	}
