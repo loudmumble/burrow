@@ -24,6 +24,10 @@ type mockProvider struct {
 	lastScanPorts    string
 	downloadAgentErr string
 	uploadAgentErr   string
+	rsocksStarts     int
+	rsocksListen     string
+	rsocksUsername   string
+	rsocksPassword   string
 }
 
 func newMockProvider() *mockProvider {
@@ -174,7 +178,16 @@ func (m *mockProvider) StartSOCKS5Chained(sessionIDs []string, listenAddr string
 func (m *mockProvider) StopSOCKS5(sessionID string) error                                     { return nil }
 func (m *mockProvider) IsReverseSOCKS5Active(sessionID string) bool                           { return false }
 func (m *mockProvider) ReverseSOCKS5Addr(sessionID string) string                             { return "" }
-func (m *mockProvider) SendSOCKS5Start(sessionID, listenAddr string) error                    { return nil }
+func (m *mockProvider) SendSOCKS5Start(sessionID, listenAddr string) error {
+	return m.SendSOCKS5StartWithAuth(sessionID, listenAddr, "", "")
+}
+func (m *mockProvider) SendSOCKS5StartWithAuth(sessionID, listenAddr, username, password string) error {
+	m.rsocksStarts++
+	m.rsocksListen = listenAddr
+	m.rsocksUsername = username
+	m.rsocksPassword = password
+	return nil
+}
 func (m *mockProvider) SendSOCKS5Stop(sessionID string) error                                 { return nil }
 func (m *mockProvider) KillAgent(sessionID string) error              { return nil }
 func (m *mockProvider) KillSession(sessionID string) error             { return nil }
@@ -807,6 +820,64 @@ func TestUploadEndpointMissingData(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty data, got %d", resp.StatusCode)
 	}
+}
+
+func TestReverseSOCKS5ListenerSecurity(t *testing.T) {
+	t.Run("defaults to loopback", func(t *testing.T) {
+		mp := newMockProvider()
+		ts := newTestServer(mp, NewEventBus())
+		defer ts.Close()
+
+		resp, err := http.Post(ts.URL+"/api/sessions/abc/rsocks5", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+		if mp.rsocksStarts != 1 || mp.rsocksListen != "127.0.0.1:1080" {
+			t.Fatalf("reverse SOCKS5 start = %d on %q, want one loopback start", mp.rsocksStarts, mp.rsocksListen)
+		}
+	})
+
+	t.Run("rejects unauthenticated wildcard", func(t *testing.T) {
+		mp := newMockProvider()
+		ts := newTestServer(mp, NewEventBus())
+		defer ts.Close()
+
+		body := `{"listen":"0.0.0.0:1080"}`
+		resp, err := http.Post(ts.URL+"/api/sessions/abc/rsocks5", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d", resp.StatusCode)
+		}
+		if mp.rsocksStarts != 0 {
+			t.Fatalf("provider received %d unsafe start requests, want none", mp.rsocksStarts)
+		}
+	})
+
+	t.Run("allows authenticated wildcard", func(t *testing.T) {
+		mp := newMockProvider()
+		ts := newTestServer(mp, NewEventBus())
+		defer ts.Close()
+
+		body := `{"listen":"0.0.0.0:1080","username":"operator","password":"secret"}`
+		resp, err := http.Post(ts.URL+"/api/sessions/abc/rsocks5", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d", resp.StatusCode)
+		}
+		if mp.rsocksStarts != 1 || mp.rsocksUsername != "operator" || mp.rsocksPassword != "secret" {
+			t.Fatalf("authenticated reverse SOCKS5 request was not preserved: %#v", mp)
+		}
+	})
 }
 
 func TestStopStartTunnel(t *testing.T) {

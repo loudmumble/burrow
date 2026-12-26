@@ -26,17 +26,21 @@ auto_bind:
   - transport: "raw"
     action: "rsocks5"
     listen: "0.0.0.0:1080"
+    username: "operator"
+    password: "strong-password"
 ```
 
 ## Rules
 
-Each auto-bind rule has four fields:
+Each auto-bind rule has these fields:
 
 | Field | Required | Description |
 |-------|----------|-------------|
 | `action` | Yes | Service to start: `socks5`, `tun`, or `rsocks5` |
 | `transport` | No | Only apply to agents using this transport (`raw`, `ws`, `dns`, `icmp`, `http`, `grpc`, `quic`, `relay`). Empty = all transports |
-| `listen` | No | Listen address for SOCKS5/rsocks5. Default: `127.0.0.1:1080` (socks5), `0.0.0.0:1080` (rsocks5) |
+| `listen` | No | Listen address for SOCKS5/rsocks5. Both default to `127.0.0.1:1080` |
+| `username` | No | SOCKS5 username; required with `password` for a non-loopback `rsocks5` listener |
+| `password` | No | SOCKS5 password; required with `username` for a non-loopback `rsocks5` listener |
 | `routes_from_agent` | No | For `tun` action: auto-add the agent's IP addresses as routes |
 
 ## How It Works
@@ -93,6 +97,8 @@ auto_bind:
   - transport: "ws"
     action: "rsocks5"
     listen: "0.0.0.0:9050"
+    username: "operator"
+    password: "strong-password"
 ```
 
 All agents get SOCKS5. Raw agents get TUN with auto-routes. WebSocket agents get reverse SOCKS5.

@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/loudmumble/burrow/internal/ntlm"
 	"github.com/loudmumble/burrow/internal/transport"
+	"golang.org/x/net/netutil"
 )
 
 func init() {
@@ -45,6 +47,29 @@ const longPollTimeout = 30 * time.Second
 
 // chanBufSize is the buffer size for data channels in stream pairs.
 const chanBufSize = 64
+
+const (
+	// maxDataBodySize bounds each HTTP allocation before data reaches the
+	// virtual connection. clientConn.Write splits larger writes at this boundary.
+	maxDataBodySize = 64 << 10
+
+	// Stream and request quotas bound state created before the inner protocol is
+	// authenticated. Per-source limits prevent one unauthenticated peer from
+	// consuming the global allowance.
+	maxStreams               = 64
+	maxStreamsPerSource      = 8
+	maxDataRequests          = 128
+	maxDataRequestsPerSource = 16
+	maxHTTPConnections       = 256
+	streamQueueTimeout       = 5 * time.Second
+	dataQueueTimeout         = 5 * time.Second
+	streamIdleTimeout        = 2*longPollTimeout + 15*time.Second
+	httpReadHeaderTimeout    = 5 * time.Second
+	httpReadTimeout          = 15 * time.Second
+	httpWriteTimeout         = longPollTimeout + 15*time.Second
+	httpIdleTimeout          = 60 * time.Second
+	httpMaxHeaderBytes       = 32 << 10
+)
 
 // connectResponse is the JSON body returned by POST /t/connect.
 type connectResponse struct {
@@ -239,6 +264,7 @@ type clientConn struct {
 	remote   net.Addr
 	profile  transport.Profile
 
+	writeMu      sync.Mutex
 	mu           sync.Mutex
 	closed       bool
 	closeCh      chan struct{}
@@ -360,6 +386,9 @@ func (c *clientConn) Read(p []byte) (int, error) {
 }
 
 func (c *clientConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -367,27 +396,43 @@ func (c *clientConn) Write(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 
+	written := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > maxDataBodySize {
+			chunk = chunk[:maxDataBodySize]
+		}
+		if err := c.writeChunk(chunk); err != nil {
+			return written, err
+		}
+		written += len(chunk)
+		p = p[len(chunk):]
+	}
+	return written, nil
+}
+
+func (c *clientConn) writeChunk(p []byte) error {
 	url := c.baseURL + "data?s=" + c.streamID
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(p))
 	if err != nil {
-		return 0, fmt.Errorf("http write: %w", err)
+		return fmt.Errorf("http write: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	applyHTTPProfile(req, c.profile)
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("http write: %w", err)
+		return fmt.Errorf("http write: %w", err)
 	}
 	resp.Body.Close()
 
 	if resp.StatusCode == http.StatusGone {
-		return 0, errors.New("write on closed connection")
+		return errors.New("write on closed connection")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("http write: unexpected status %d", resp.StatusCode)
+		return fmt.Errorf("http write: unexpected status %d", resp.StatusCode)
 	}
-	return len(p), nil
+	return nil
 }
 
 func (c *clientConn) Close() error {
@@ -451,13 +496,21 @@ type HTTPTransport struct {
 	profile    transport.Profile
 
 	streams sync.Map
+
+	quotaMu          sync.Mutex
+	streamCount      int
+	streamsBySource  map[string]int
+	requestCount     int
+	requestsBySource map[string]int
 }
 
 // NewHTTPTransport creates a new HTTP transport.
 func NewHTTPTransport() *HTTPTransport {
 	return &HTTPTransport{
-		connCh: make(chan net.Conn, 64),
-		closed: make(chan struct{}),
+		connCh:           make(chan net.Conn, 64),
+		closed:           make(chan struct{}),
+		streamsBySource:  make(map[string]int),
+		requestsBySource: make(map[string]int),
 	}
 }
 
@@ -500,6 +553,7 @@ func (t *HTTPTransport) Listen(ctx context.Context, addr string, tlsCfg *tls.Con
 		return err
 	}
 	ln = transport.WrapListener(ln)
+	ln = netutil.LimitListener(ln, maxHTTPConnections)
 
 	t.mu.Lock()
 	t.listener = ln
@@ -513,7 +567,12 @@ func (t *HTTPTransport) Listen(ctx context.Context, addr string, tlsCfg *tls.Con
 	mux.HandleFunc("/", t.handleCover)
 
 	t.httpServer = &http.Server{
-		Handler: mux,
+		Handler:           mux,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
 	}
 
 	go func() {
@@ -556,6 +615,18 @@ func (t *HTTPTransport) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	source := requestSource(r)
+	if status := t.reserveStream(source); status != 0 {
+		http.Error(w, "stream limit reached", status)
+		return
+	}
+	reserved := true
+	defer func() {
+		if reserved {
+			t.releaseStream(source)
+		}
+	}()
+
 	// Generate random stream ID.
 	idBytes := make([]byte, 16)
 	if _, err := rand.Read(idBytes); err != nil {
@@ -581,21 +652,45 @@ func (t *HTTPTransport) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Store both channels and the server conn for the HTTP handlers.
 	t.streams.Store(streamID, &serverStream{
+	ss := &serverStream{
 		conn:           srvConn,
 		clientToServer: clientToServer,
 		serverToClient: serverToClient,
+	}
+	ss.idleTimer = time.AfterFunc(streamIdleTimeout, func() {
+		_ = srvConn.Close()
 	})
+	srvConn.onClose = func() {
+		ss.stopIdleTimer()
+		t.streams.Delete(streamID)
+		t.releaseStream(source)
+	}
 
-	// Send response with stream ID.
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(connectResponse{ID: streamID})
+	// Store both channels and the server conn for the HTTP handlers. Ownership
+	// of the quota passes to srvConn.Close from this point onward.
+	t.streams.Store(streamID, ss)
+	reserved = false
 
 	// Enqueue the server-side conn for Accept().
+	timer := time.NewTimer(streamQueueTimeout)
+	defer timer.Stop()
 	select {
 	case t.connCh <- acceptedConn:
+	case t.connCh <- srvConn:
+		response, _ := json.Marshal(connectResponse{ID: streamID})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(append(response, '\n')); err != nil {
+			_ = srvConn.Close()
+		}
+	case <-r.Context().Done():
+		_ = srvConn.Close()
 	case <-srvCtx.Done():
-		srvConn.Close()
+		_ = srvConn.Close()
+		http.Error(w, "server closed", http.StatusServiceUnavailable)
+	case <-timer.C:
+		_ = srvConn.Close()
+		http.Error(w, "connection queue full", http.StatusServiceUnavailable)
 	}
 }
 
@@ -604,6 +699,29 @@ type serverStream struct {
 	conn           *streamConn
 	clientToServer chan []byte // client writes here, server reads
 	serverToClient chan []byte // server writes here, client reads
+
+	idleMu    sync.Mutex
+	idleTimer *time.Timer
+	closed    bool
+}
+
+func (s *serverStream) touch() bool {
+	s.idleMu.Lock()
+	defer s.idleMu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.idleTimer.Reset(streamIdleTimeout)
+	return true
+}
+
+func (s *serverStream) stopIdleTimer() {
+	s.idleMu.Lock()
+	s.closed = true
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+	}
+	s.idleMu.Unlock()
 }
 
 // handleData handles both POST (client→server) and GET (server→client) data.
@@ -622,20 +740,41 @@ func (t *HTTPTransport) handleData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ss := val.(*serverStream)
+	if !ss.touch() {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+
+	source := requestSource(r)
+	if status := t.reserveDataRequest(source); status != 0 {
+		http.Error(w, "too many data requests", status)
+		return
+	}
+	defer t.releaseDataRequest(source)
 
 	switch r.Method {
 	case http.MethodPost:
 		t.handleDataPost(w, r, ss)
 	case http.MethodGet:
-		t.handleDataGet(w, ss)
+		t.handleDataGet(w, r, ss)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
 func (t *HTTPTransport) handleDataPost(w http.ResponseWriter, r *http.Request, ss *serverStream) {
+	if r.ContentLength > maxDataBodySize {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDataBodySize)
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "read error", http.StatusBadRequest)
 		return
 	}
@@ -646,15 +785,21 @@ func (t *HTTPTransport) handleDataPost(w http.ResponseWriter, r *http.Request, s
 	}
 
 	// Write data into the clientToServer channel.
+	timer := time.NewTimer(dataQueueTimeout)
+	defer timer.Stop()
 	select {
 	case ss.clientToServer <- data:
 		w.WriteHeader(http.StatusOK)
 	case <-ss.conn.closeCh:
 		w.WriteHeader(http.StatusGone)
+	case <-r.Context().Done():
+		return
+	case <-timer.C:
+		http.Error(w, "data queue full", http.StatusServiceUnavailable)
 	}
 }
 
-func (t *HTTPTransport) handleDataGet(w http.ResponseWriter, ss *serverStream) {
+func (t *HTTPTransport) handleDataGet(w http.ResponseWriter, r *http.Request, ss *serverStream) {
 	// Long-poll: wait up to longPollTimeout for data from server→client.
 	timer := time.NewTimer(longPollTimeout)
 	defer timer.Stop()
@@ -670,8 +815,76 @@ func (t *HTTPTransport) handleDataGet(w http.ResponseWriter, ss *serverStream) {
 		w.Write(data)
 	case <-ss.conn.closeCh:
 		w.WriteHeader(http.StatusGone)
+	case <-r.Context().Done():
+		return
 	case <-timer.C:
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func requestSource(r *http.Request) string {
+	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0 {
+		fingerprint := sha256.Sum256(r.TLS.VerifiedChains[0][0].Raw)
+		return "cert:" + hex.EncodeToString(fingerprint[:])
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func (t *HTTPTransport) reserveStream(source string) int {
+	t.quotaMu.Lock()
+	defer t.quotaMu.Unlock()
+	if t.streamCount >= maxStreams {
+		return http.StatusServiceUnavailable
+	}
+	if t.streamsBySource[source] >= maxStreamsPerSource {
+		return http.StatusTooManyRequests
+	}
+	t.streamCount++
+	t.streamsBySource[source]++
+	return 0
+}
+
+func (t *HTTPTransport) releaseStream(source string) {
+	t.quotaMu.Lock()
+	defer t.quotaMu.Unlock()
+	if count := t.streamsBySource[source]; count > 1 {
+		t.streamsBySource[source] = count - 1
+	} else if count == 1 {
+		delete(t.streamsBySource, source)
+	}
+	if t.streamCount > 0 {
+		t.streamCount--
+	}
+}
+
+func (t *HTTPTransport) reserveDataRequest(source string) int {
+	t.quotaMu.Lock()
+	defer t.quotaMu.Unlock()
+	if t.requestCount >= maxDataRequests {
+		return http.StatusServiceUnavailable
+	}
+	if t.requestsBySource[source] >= maxDataRequestsPerSource {
+		return http.StatusTooManyRequests
+	}
+	t.requestCount++
+	t.requestsBySource[source]++
+	return 0
+}
+
+func (t *HTTPTransport) releaseDataRequest(source string) {
+	t.quotaMu.Lock()
+	defer t.quotaMu.Unlock()
+	if count := t.requestsBySource[source]; count > 1 {
+		t.requestsBySource[source] = count - 1
+	} else if count == 1 {
+		delete(t.requestsBySource, source)
+	}
+	if t.requestCount > 0 {
+		t.requestCount--
 	}
 }
 

@@ -230,7 +230,7 @@ Commands available in the interactive shell:
   tap stop                           Stop TAP interface
   socks5 start [listen]              Start SOCKS5 proxy (default 127.0.0.1:1080)
   socks5 stop                        Stop SOCKS5 proxy
-  rsocks5 start [listen]             Start reverse SOCKS5 on agent (0.0.0.0:1080)
+  rsocks5 start [listen] [user pass] Start reverse SOCKS5 on agent (127.0.0.1:1080)
   rsocks5 stop                       Stop reverse SOCKS5
   exec <command>                     Execute a command on the agent
   download <remote> [local]          Download file from agent
@@ -367,7 +367,7 @@ Example:
 				fmt.Println("  tap stop                           Stop TAP interface")
 				fmt.Println("  socks5 start [listen]              Start SOCKS5 proxy (default: 127.0.0.1:1080)")
 				fmt.Println("  socks5 stop                        Stop SOCKS5 proxy")
-				fmt.Println("  rsocks5 start [listen]             Start reverse SOCKS5 on agent (default: 0.0.0.0:1080)")
+				fmt.Println("  rsocks5 start [listen] [user pass] Start reverse SOCKS5 on agent (default: 127.0.0.1:1080)")
 				fmt.Println("  rsocks5 stop                       Stop reverse SOCKS5 proxy")
 				fmt.Println("  exec <command>                     Execute a shell command on the agent")
 				fmt.Println("  download <remote> [local]          Download file from agent")
@@ -406,6 +406,8 @@ func init() {
 	sessionListCmd.Flags().Bool("json", false, "Output session list as JSON")
 	sessionUpgradeCmd.Flags().String("binary", "", "Path to the binary to upgrade the agent with")
 	sessionDownloadCmd.Flags().String("out", "", "Write downloaded file to this local path (default: stdout)")
+	sessionRsocks5Cmd.Flags().String("username", "", "SOCKS5 username (required with password for non-loopback listeners)")
+	sessionRsocks5Cmd.Flags().String("password", "", "SOCKS5 password (required with username for non-loopback listeners)")
 }
 
 func printSessionTunnels(client *http.Client, baseURL, sessionID, token string) {
@@ -905,18 +907,26 @@ func handleSocks5Cmd(client *http.Client, baseURL, sessionID string, args []stri
 
 func handleRSocks5Cmd(client *http.Client, baseURL, sessionID string, args []string, token string) {
 	if len(args) == 0 {
-		fmt.Println("Usage: rsocks5 start [listen] | rsocks5 stop")
-		fmt.Println("  listen: Reverse SOCKS5 listen address (default: 0.0.0.0:1080)")
+		fmt.Println("Usage: rsocks5 start [listen] [username password] | rsocks5 stop")
+		fmt.Println("  listen: Reverse SOCKS5 listen address (default: 127.0.0.1:1080)")
+		fmt.Println("  username/password: required for non-loopback listeners")
 		return
 	}
 	switch args[0] {
 	case "start":
-		listen := "0.0.0.0:1080"
+		listen := "127.0.0.1:1080"
 		if len(args) >= 2 {
 			listen = args[1]
 		}
-		body := fmt.Sprintf(`{"listen":%q}`, listen)
-		req, err := newAuthRequest(http.MethodPost, baseURL+"/api/sessions/"+sessionID+"/rsocks5", strings.NewReader(body), token)
+		username, password := "", ""
+		if len(args) >= 3 {
+			username = args[2]
+		}
+		if len(args) >= 4 {
+			password = args[3]
+		}
+		body, _ := json.Marshal(map[string]string{"listen": listen, "username": username, "password": password})
+		req, err := newAuthRequest(http.MethodPost, baseURL+"/api/sessions/"+sessionID+"/rsocks5", bytes.NewReader(body), token)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 			return
@@ -1381,7 +1391,7 @@ var sessionSleepCmd = &cobra.Command{
 var sessionRsocks5Cmd = &cobra.Command{
 	Use:   "rsocks5 <start|stop> <session-id> [listen]",
 	Short: "Start or stop reverse SOCKS5 on an agent",
-	Long:  "Start a reverse SOCKS5 proxy on the agent, or stop an existing one.",
+	Long:  "Start a reverse SOCKS5 proxy on the agent, or stop an existing one. Non-loopback listeners require --username and --password.",
 	Args:  cobra.MinimumNArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
 		action := args[0]
@@ -1395,12 +1405,14 @@ var sessionRsocks5Cmd = &cobra.Command{
 
 		switch action {
 		case "start":
-			listen := "0.0.0.0:1080"
+			listen := "127.0.0.1:1080"
 			if len(args) >= 3 {
 				listen = args[2]
 			}
-			body := fmt.Sprintf(`{"listen":%q}`, listen)
-			req, err := newAuthRequest(http.MethodPost, baseURL+"/api/sessions/"+sessionID+"/rsocks5", strings.NewReader(body), token)
+			username, _ := cmd.Flags().GetString("username")
+			password, _ := cmd.Flags().GetString("password")
+			body, _ := json.Marshal(map[string]string{"listen": listen, "username": username, "password": password})
+			req, err := newAuthRequest(http.MethodPost, baseURL+"/api/sessions/"+sessionID+"/rsocks5", bytes.NewReader(body), token)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[!] %v\n", err)
 				os.Exit(1)

@@ -179,6 +179,41 @@ func TestMultipleMessagesOnStream(t *testing.T) {
 	}
 }
 
+func TestSOCKS5StartRequestIDRoundTrip(t *testing.T) {
+	const requestID = "0123456789abcdef0123456789abcdef"
+	startMsg, err := EncodeSOCKS5Start(&SOCKS5StartPayload{
+		SessionID:  "session-1",
+		ListenAddr: "0.0.0.0:1080",
+		RequestID:  requestID,
+	})
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5Start: %v", err)
+	}
+	start, err := DecodeSOCKS5Start(startMsg)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5Start: %v", err)
+	}
+	if start.RequestID != requestID {
+		t.Fatalf("start RequestID = %q, want %q", start.RequestID, requestID)
+	}
+
+	ackMsg, err := EncodeSOCKS5StartAck(&SOCKS5StartAckPayload{
+		SessionID:  start.SessionID,
+		ListenAddr: "0.0.0.0:1080",
+		RequestID:  start.RequestID,
+	})
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5StartAck: %v", err)
+	}
+	ack, err := DecodeSOCKS5StartAck(ackMsg)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5StartAck: %v", err)
+	}
+	if ack.RequestID != requestID {
+		t.Fatalf("ack RequestID = %q, want %q", ack.RequestID, requestID)
+	}
+}
+
 // --- Handshake ---
 
 func TestHandshakeRoundTrip(t *testing.T) {
@@ -273,6 +308,33 @@ func TestHandshakeAckRoundTrip(t *testing.T) {
 	}
 	if decoded.ProxyVersion != original.ProxyVersion {
 		t.Errorf("ProxyVersion = %q, want %q", decoded.ProxyVersion, original.ProxyVersion)
+	}
+}
+
+func TestAuthenticatedSOCKS5StartRoundTrip(t *testing.T) {
+	original := &SOCKS5StartPayload{
+		SessionID:  "sess-abc-123",
+		ListenAddr: "0.0.0.0:1080",
+		Username:   "operator",
+		Password:   "secret",
+	}
+
+	msg, err := EncodeSOCKS5StartAuth(original)
+	if err != nil {
+		t.Fatalf("EncodeSOCKS5StartAuth: %v", err)
+	}
+	if msg.Type != MsgSOCKS5StartAuth {
+		t.Fatalf("Type = %s, want SOCKS5StartAuth", msg.Type)
+	}
+	decoded, err := DecodeSOCKS5Start(msg)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5Start: %v", err)
+	}
+	if decoded.SessionID != original.SessionID || decoded.ListenAddr != original.ListenAddr {
+		t.Fatalf("decoded listener identity = %#v, want %#v", decoded, original)
+	}
+	if decoded.Username != original.Username || decoded.Password != original.Password {
+		t.Fatalf("decoded credentials = %q/%q, want original credentials", decoded.Username, decoded.Password)
 	}
 }
 

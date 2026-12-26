@@ -50,7 +50,9 @@ function dashboard() {
 
     // Reverse SOCKS5 state
     rsocksLoading: false,
-    newRsocksListen: '0.0.0.0:1080',
+    newRsocksListen: '127.0.0.1:1080',
+    newRsocksUser: '',
+    newRsocksPass: '',
 
     // Chained SOCKS5 state
     socksChainIds: [],
@@ -915,7 +917,11 @@ function dashboard() {
         const res = await fetch('/api/sessions/' + this.selected + '/rsocks5', {
           method: 'POST',
           headers: Object.assign({ 'Content-Type': 'application/json' }, this.authHeaders()),
-          body: JSON.stringify({ listen: this.newRsocksListen.trim() })
+          body: JSON.stringify({
+            listen: this.newRsocksListen.trim(),
+            username: this.newRsocksUser.trim(),
+            password: this.newRsocksPass
+          })
         });
         if (await this.handleFetchError(res, 'Start Reverse SOCKS5')) return;
         await this.fetchSessions();

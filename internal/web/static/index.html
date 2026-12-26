@@ -489,7 +489,9 @@
           </div>
           <template x-if="!(selectedSessionData && selectedSessionData.rsocks_addr) && canWrite()">
             <div class="tun-btn-row">
-              <input type="text" placeholder="0.0.0.0:1080" x-model="newRsocksListen" style="max-width:190px">
+              <input type="text" placeholder="127.0.0.1:1080" x-model="newRsocksListen" style="max-width:190px">
+              <input type="text" placeholder="Username (required off-host)" x-model="newRsocksUser" style="max-width:190px">
+              <input type="password" placeholder="Password (required off-host)" x-model="newRsocksPass" style="max-width:190px">
               <button class="btn btn-primary" @click="startRsocks()" :disabled="rsocksLoading">▶ START R.SOCKS5</button>
             </div>
           </template>
@@ -653,7 +655,7 @@
   <dialog id="auth-modal" @click="if ($event.target === $el) $el.close()">
     <form method="dialog" @submit.prevent="submitAuthToken()">
       <h3>API Authentication</h3>
-      <p>Enter the operator bearer token printed by the server.</p>
+      <p>Enter the configured bearer token or the token displayed once during interactive server startup.</p>
       <div class="modal-error" x-show="modalError" x-text="modalError"></div>
       <div class="form-row">
         <label>Token</label>

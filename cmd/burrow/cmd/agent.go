@@ -1343,7 +1343,7 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 				errStr, _ := protocol.DecodeError(msg)
 				return fmt.Errorf("server error: %s", errStr)
 
-			case protocol.MsgSOCKS5Start:
+			case protocol.MsgSOCKS5Start, protocol.MsgSOCKS5StartAuth:
 				socksPayload, decErr := protocol.DecodeSOCKS5Start(msg)
 				if decErr != nil {
 					fmt.Fprintf(os.Stderr, "[!] Bad SOCKS5 start: %v\n", decErr)
@@ -1351,9 +1351,30 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 				}
 				listenAddr := socksPayload.ListenAddr
 				if listenAddr == "" {
-					listenAddr = "0.0.0.0:1080"
+					listenAddr = "127.0.0.1:1080"
 				}
 				fmt.Printf("[*] Reverse SOCKS5 start requested on %s\n", listenAddr)
+				socksAck := &protocol.SOCKS5StartAckPayload{
+					SessionID:  socksPayload.SessionID,
+					ListenAddr: listenAddr,
+				}
+				if msg.Type == protocol.MsgSOCKS5Start && (socksPayload.Username != "" || socksPayload.Password != "") {
+					socksAck.Error = "authenticated reverse SOCKS5 requests require the authenticated message type"
+				} else if msg.Type == protocol.MsgSOCKS5StartAuth && (socksPayload.Username == "" || socksPayload.Password == "") {
+					socksAck.Error = "authenticated reverse SOCKS5 requests require username and password"
+				} else if validateErr := proxy.ValidateSOCKS5ListenAuth(listenAddr, socksPayload.Username, socksPayload.Password); validateErr != nil {
+					socksAck.Error = validateErr.Error()
+				}
+
+				if socksAck.Error != "" {
+					socksAckMsg, encErr := protocol.EncodeSOCKS5StartAck(socksAck)
+					if encErr != nil {
+						fmt.Fprintf(os.Stderr, "[!] Encode SOCKS5 start ack: %v\n", encErr)
+						continue
+					}
+					_ = writeCtrl(ctrl, &ctrlMu, socksAckMsg)
+					continue
+				}
 
 				// Stop any pre-existing server before starting fresh.
 				if cancel, ok := activeSocksCancel[reverseSOCKS5Key]; ok {
@@ -1368,6 +1389,7 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 				socksAck := &protocol.SOCKS5StartAckPayload{
 					SessionID:  socksPayload.SessionID,
 					ListenAddr: listenAddr,
+					RequestID:  socksPayload.RequestID,
 				}
 
 				// Build a full RFC-compliant SOCKS5 server using the proxy package.
@@ -1377,6 +1399,8 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 				// so the operator dials the final target from its own network.
 				socksCfg := proxy.DefaultConfig()
 				socksCfg.ListenAddr = listenAddr
+				socksCfg.Username = socksPayload.Username
+				socksCfg.Password = socksPayload.Password
 				socksCfg.Dialer = proxy.NewReverseSessionDialer(sess)
 				socksCfg.UDPRelay = func(target string, payload []byte) ([]byte, error) {
 					return proxy.ReverseUDPRelayViaSession(sess, target, payload, 5*time.Second)
