@@ -14,6 +14,7 @@ import (
 	"github.com/loudmumble/burrow/internal/discovery"
 	"github.com/loudmumble/burrow/internal/operator"
 	"github.com/loudmumble/burrow/internal/protocol"
+	"golang.org/x/time/rate"
 )
 
 // mockProvider implements SessionProvider with canned data.
@@ -266,8 +267,8 @@ func newTestServer(provider SessionProvider, events *EventBus) *httptest.Server 
 	mux := http.NewServeMux()
 	registerAPIRoutes(mux, provider, nil, nil, "test-token", nil, "")
 
-	h := &apiHandler{apiToken: "test-token"}
-	mux.Handle("GET /api/events", h.AuthMiddleware(events))
+	h := &apiHandler{apiToken: "test-token", rateLimiterAPI: rate.NewLimiter(rate.Limit(100), 200)}
+	mux.Handle("GET /api/events", h.authenticatedRateLimit(h.rateLimiterAPI, events))
 
 	// static files
 	staticHandler := http.FileServer(http.FS(StaticFS))
@@ -660,6 +661,52 @@ func TestAuthMiddlewareWrongToken(t *testing.T) {
 
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with wrong token, got %d", resp.StatusCode)
+	}
+}
+
+func TestAuthenticatedRateLimitReservesCapacity(t *testing.T) {
+	h := &apiHandler{apiToken: "test-token", operators: operator.NewRegistry()}
+	limiter := rate.NewLimiter(rate.Every(time.Hour), 1)
+	called := 0
+	handler := h.authenticatedRateLimit(limiter, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	unauthenticated := []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/api/sessions", nil),
+		httptest.NewRequest(http.MethodGet, "/api/sessions?token=test-token", nil),
+		httptest.NewRequest(http.MethodGet, "/api/sessions", nil),
+	}
+	unauthenticated[2].Header.Set("Authorization", "Bearer wrong-token")
+	for i, req := range unauthenticated {
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated request %d status = %d, want 401", i, rr.Code)
+		}
+	}
+
+	authorized := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	authorized.Header.Set("Authorization", "Bearer test-token")
+	rr := httptest.NewRecorder()
+	handler(rr, authorized)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("first authorized request status = %d, want 204", rr.Code)
+	}
+	if called != 1 {
+		t.Fatalf("handler calls = %d, want 1", called)
+	}
+
+	authorized = httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	authorized.Header.Set("Authorization", "Bearer test-token")
+	rr = httptest.NewRecorder()
+	handler(rr, authorized)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("second authorized request status = %d, want 429", rr.Code)
+	}
+	if called != 1 {
+		t.Fatalf("rate-limited request reached handler; calls = %d", called)
 	}
 }
 
