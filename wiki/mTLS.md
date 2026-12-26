@@ -223,8 +223,9 @@ burrow payload gen --server 10.10.10.1:11601 --os linux --arch amd64
 ### Standalone `burrow agent` with HMAC auth (`dns`, `doh`, `icmp`)
 
 ```bash
-# Extract 32-byte token from ~/.burrow/auth-token.bin as base64:
-TOKEN_B64=$(head -c 32 ~/.burrow/auth-token.bin | base64 -w0)
+# Extract the newest active 32-byte token from ~/.burrow/auth-token.bin as base64
+# (works for single 40-byte records, 80-byte rotated files, and legacy 32-byte files):
+TOKEN_B64=$(tail -c 40 ~/.burrow/auth-token.bin | head -c 32 | base64 -w0)
 ./burrow agent --connect tunnel.example.com:53 -t dns --token "$TOKEN_B64"
 ```
 

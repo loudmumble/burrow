@@ -1399,12 +1399,12 @@ func (h *apiHandler) genPayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tokenPath := filepath.Join(h.certDir, "auth-token.bin")
-	token, tokenErr := auth.LoadOrGenerateToken(tokenPath)
+	records, tokenErr := auth.LoadOrGenerateTokenRecords(tokenPath)
 	if tokenErr != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("load token: %v", tokenErr))
 		return
 	}
-	challengeVerifier, cvErr := auth.NewChallengeVerifier(token[:])
+	challengeVerifier, cvErr := auth.NewExpiringMultiChallengeVerifier(records)
 	if cvErr != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("create verifier: %v", cvErr))
 		return
@@ -1454,6 +1454,11 @@ func (h *apiHandler) removeListener(w http.ResponseWriter, r *http.Request) {
 
 // rotateToken handles POST /api/auth/rotate — rotates the auth token with a 24h grace period.
 func (h *apiHandler) rotateToken(w http.ResponseWriter, r *http.Request) {
+	me := operatorFromRequest(r)
+	if !me.Role.IsAdmin() {
+		writeError(w, http.StatusForbidden, "admin role required to rotate auth token")
+		return
+	}
 	if h.listenerMgr == nil {
 		writeError(w, http.StatusServiceUnavailable, "listener manager not available")
 		return

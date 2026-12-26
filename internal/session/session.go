@@ -2716,19 +2716,14 @@ func (m *Manager) SendSOCKS5StartWithAuth(sessionID, listenAddr, username, passw
 	if err != nil {
 		return err
 	}
-	msg, err := protocol.EncodeSOCKS5Start(&protocol.SOCKS5StartPayload{
-		SessionID:  sessionID,
-		ListenAddr: listenAddr,
-		RequestID:  requestID,
-	})
 	payload := &protocol.SOCKS5StartPayload{
 		SessionID:  sessionID,
 		ListenAddr: listenAddr,
+		RequestID:  requestID,
 		Username:   username,
 		Password:   password,
 	}
 	var msg *protocol.Message
-	var err error
 	if username != "" {
 		msg, err = protocol.EncodeSOCKS5StartAuth(payload)
 	} else {

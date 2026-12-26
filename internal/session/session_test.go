@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/loudmumble/burrow/internal/certgen"
+	"github.com/loudmumble/burrow/internal/protocol"
 	"github.com/loudmumble/burrow/internal/web"
 )
 
@@ -737,3 +738,48 @@ func TestHandleSOCKS5AckRequiresMatchingRequest(t *testing.T) {
 		t.Fatalf("replayed acknowledgement changed address to %q", got)
 	}
 }
+
+func TestSendSOCKS5StartWithAuthIncludesRequestID(t *testing.T) {
+	m := NewManager()
+	srvCtrl, agentCtrl := net.Pipe()
+	defer srvCtrl.Close()
+	defer agentCtrl.Close()
+
+	m.Add(&Info{ID: "s1", Active: true, CreatedAt: time.Now()})
+	ac := m.getConn("s1")
+	ac.Ctrl = srvCtrl
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- m.SendSOCKS5StartWithAuth("s1", "0.0.0.0:1080", "alice", "s3cr3t")
+	}()
+
+	msg, err := protocol.ReadMessage(agentCtrl)
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if msg.Type != protocol.MsgSOCKS5StartAuth {
+		t.Fatalf("message type = %v, want MsgSOCKS5StartAuth", msg.Type)
+	}
+	payload, err := protocol.DecodeSOCKS5Start(msg)
+	if err != nil {
+		t.Fatalf("DecodeSOCKS5Start: %v", err)
+	}
+	if payload.RequestID == "" {
+		t.Fatal("expected non-empty RequestID in SOCKS5StartAuth payload")
+	}
+	if payload.Username != "alice" || payload.Password != "s3cr3t" {
+		t.Fatalf("unexpected credentials: %q / %q", payload.Username, payload.Password)
+	}
+
+	if !m.HandleSOCKS5Ack("s1", payload.RequestID, "", "0.0.0.0:1080") {
+		t.Fatal("HandleSOCKS5Ack rejected matching RequestID")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("SendSOCKS5StartWithAuth returned error: %v", err)
+	}
+	if !m.IsReverseSOCKS5Active("s1") {
+		t.Fatal("expected reverse SOCKS5 to be active after matching ack")
+	}
+}
+

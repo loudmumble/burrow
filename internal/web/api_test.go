@@ -1043,6 +1043,18 @@ func TestRBACAndSessionLocks(t *testing.T) {
 		t.Fatalf("admin POST /api/operators = %d, want 201", r.StatusCode)
 	}
 
+	// 2b. Non-admin operator cannot rotate shared auth token (403); admin passes RBAC check.
+	r = doReq("POST", "/api/auth/rotate", op1Tok, `{}`)
+	r.Body.Close()
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("operator POST /api/auth/rotate = %d, want 403", r.StatusCode)
+	}
+	r = doReq("POST", "/api/auth/rotate", "root-admin-token", `{}`)
+	r.Body.Close()
+	if r.StatusCode == http.StatusForbidden {
+		t.Fatalf("admin POST /api/auth/rotate was unexpectedly forbidden (403)")
+	}
+
 	// 3. Alice locks session "abc"; Bob gets 409 Conflict when trying to mutate it; Alice & Admin succeed.
 	r = doReq("POST", "/api/sessions/abc/lock", op1Tok, "")
 	r.Body.Close()

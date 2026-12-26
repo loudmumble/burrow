@@ -489,6 +489,10 @@ func runServer(cmd *cobra.Command, _ []string) {
 			fmt.Fprintln(os.Stderr, "[!] --mtls requires a certificate directory (~/.burrow)")
 			os.Exit(1)
 		}
+		if mkErr := os.MkdirAll(certDir, 0700); mkErr != nil {
+			fmt.Fprintf(os.Stderr, "[!] Failed to create cert directory %s: %v\n", certDir, mkErr)
+			os.Exit(1)
+		}
 		caPath := filepath.Join(certDir, "ca.pem")
 		caKeyPath := filepath.Join(certDir, "ca-key.pem")
 		ca, caErr := certgen.LoadOrGenerateCA(caPath, caKeyPath, 10*365*24*time.Hour)
@@ -497,12 +501,12 @@ func runServer(cmd *cobra.Command, _ []string) {
 			os.Exit(1)
 		}
 		tokenPath := filepath.Join(certDir, "auth-token.bin")
-		token, tokenErr := auth.LoadOrGenerateToken(tokenPath)
+		records, tokenErr := auth.LoadOrGenerateTokenRecords(tokenPath)
 		if tokenErr != nil {
 			fmt.Fprintf(os.Stderr, "[!] Failed to load/generate auth token: %v\n", tokenErr)
 			os.Exit(1)
 		}
-		cv, cvErr := auth.NewChallengeVerifier(token[:])
+		cv, cvErr := auth.NewExpiringMultiChallengeVerifier(records)
 		if cvErr != nil {
 			fmt.Fprintf(os.Stderr, "[!] Failed to create challenge verifier: %v\n", cvErr)
 			os.Exit(1)
@@ -510,6 +514,28 @@ func runServer(cmd *cobra.Command, _ []string) {
 		lm.EnableMTLS(ca, cv, tokenPath)
 		useMTLS = true
 		fmt.Fprintf(serverLog, "[*] mTLS enabled at startup (CA: %s)\n", caPath)
+	} else if !noTLS && certDir != "" && (transportName == "dns" || transportName == "doh" || transportName == "icmp") {
+		// Authenticated E2E encryption on cleartext transports (DNS/DoH/ICMP)
+		// requires a challenge-response verifier bound to the shared token.
+		// Configure it at startup without forcing mTLS on TLS listeners or
+		// adding a token-store dependency to TLS-only deployments.
+		if mkErr := os.MkdirAll(certDir, 0700); mkErr != nil {
+			fmt.Fprintf(os.Stderr, "[!] Failed to create cert directory %s: %v\n", certDir, mkErr)
+			os.Exit(1)
+		}
+		tokenPath := filepath.Join(certDir, "auth-token.bin")
+		records, tokenErr := auth.LoadOrGenerateTokenRecords(tokenPath)
+		if tokenErr != nil {
+			fmt.Fprintf(os.Stderr, "[!] Failed to load/generate auth token: %v\n", tokenErr)
+			os.Exit(1)
+		}
+		cv, cvErr := auth.NewExpiringMultiChallengeVerifier(records)
+		if cvErr != nil {
+			fmt.Fprintf(os.Stderr, "[!] Failed to create challenge verifier: %v\n", cvErr)
+			os.Exit(1)
+		}
+		lm.SetTokenVerifier(cv, tokenPath)
+		fmt.Fprintf(serverLog, "[*] Cleartext E2E auth enabled (token: %s)\n", tokenPath)
 	}
 
 	useTLS := tlsCfg != nil

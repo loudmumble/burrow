@@ -229,15 +229,15 @@ func TestChallengeVerifierBinding(t *testing.T) {
 		t.Fatalf("write response: %v", err)
 	}
 
-	result := <-resultCh
-	if result.err != nil {
-		t.Fatalf("VerifyBinding: %v", result.err)
+	res := <-resultCh
+	if res.err != nil {
+		t.Fatalf("VerifyBinding: %v", res.err)
 	}
-	if !bytes.Equal(result.binding.PSK(), tok[:]) {
+	if !bytes.Equal(res.binding.PSK(), tok[:]) {
 		t.Fatal("binding did not retain the verified token")
 	}
 	wantTranscript := append(append([]byte(nil), challenge...), response...)
-	if !bytes.Equal(result.binding.Transcript(), wantTranscript) {
+	if !bytes.Equal(res.binding.Transcript(), wantTranscript) {
 		t.Fatal("binding did not retain the verified challenge-response transcript")
 	}
 }
@@ -271,11 +271,11 @@ func TestMultiChallengeVerifierBindingSelectsMatchingToken(t *testing.T) {
 		t.Fatalf("write response: %v", err)
 	}
 
-	result := <-resultCh
-	if result.err != nil {
-		t.Fatalf("VerifyBinding: %v", result.err)
+	res := <-resultCh
+	if res.err != nil {
+		t.Fatalf("VerifyBinding: %v", res.err)
 	}
-	if !bytes.Equal(result.binding.PSK(), tok1[:]) {
+	if !bytes.Equal(res.binding.PSK(), tok1[:]) {
 		t.Fatal("binding did not select the token that authenticated the response")
 	}
 }
@@ -311,3 +311,150 @@ func TestMultiTokenVerifier(t *testing.T) {
 		t.Errorf("Verify succeeded with invalid token")
 	}
 }
+
+func TestExpiringMultiChallengeVerifierEnforcesExpiry(t *testing.T) {
+	oldTok, _ := GenerateToken()
+	newTok, _ := GenerateToken()
+
+	baseNow := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	currentTime := baseNow
+
+	v, err := NewExpiringMultiChallengeVerifier([]TokenRecord{
+		{Token: oldTok, ExpiresAt: baseNow.Add(time.Minute)},
+		{Token: newTok, ExpiresAt: baseNow.Add(time.Hour)},
+	})
+	if err != nil {
+		t.Fatalf("NewExpiringMultiChallengeVerifier: %v", err)
+	}
+	v.nowFunc = func() time.Time { return currentTime }
+
+	tryAuth := func(tok [TokenLen]byte) error {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := v.VerifyBinding(server)
+			errCh <- err
+		}()
+		challenge := make([]byte, ChallengeLen)
+		if _, err := io.ReadFull(client, challenge); err != nil {
+			return err
+		}
+		if _, err := client.Write(Response(tok[:], challenge)); err != nil {
+			return err
+		}
+		return <-errCh
+	}
+
+	if err := tryAuth(oldTok); err != nil {
+		t.Fatalf("old token should succeed before grace expiry: %v", err)
+	}
+	if err := tryAuth(newTok); err != nil {
+		t.Fatalf("new token should succeed: %v", err)
+	}
+
+	// Advance clock to exact expiry boundary (isValidAt requires strictly After).
+	currentTime = baseNow.Add(time.Minute)
+
+	if err := tryAuth(oldTok); err == nil {
+		t.Fatal("expired old token was accepted by live verifier at grace deadline")
+	}
+	if err := tryAuth(newTok); err != nil {
+		t.Fatalf("new token should still succeed after old token expiry: %v", err)
+	}
+}
+
+func TestTokenRecordRoundTripZeroAndExpiring(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-token.bin")
+	nonExpTok, _ := GenerateToken()
+	expTok, _ := GenerateToken()
+	expTime := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+
+	want := []TokenRecord{
+		{Token: nonExpTok, ExpiresAt: time.Time{}},
+		{Token: expTok, ExpiresAt: expTime},
+	}
+	if err := WriteTokenRecordsAtomic(path, want); err != nil {
+		t.Fatalf("WriteTokenRecordsAtomic: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		load func(string) ([]TokenRecord, error)
+	}{
+		{name: "LoadTokenRecords", load: LoadTokenRecords},
+		{name: "LoadOrGenerateTokenRecords", load: LoadOrGenerateTokenRecords},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.load(path)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if len(got) != 2 {
+				t.Fatalf("got %d records, want 2", len(got))
+			}
+			if !bytes.Equal(got[0].Token[:], nonExpTok[:]) || !got[0].ExpiresAt.IsZero() {
+				t.Fatalf("record 0 mismatch: got expiresAt=%v, want zero", got[0].ExpiresAt)
+			}
+			if !bytes.Equal(got[1].Token[:], expTok[:]) || !got[1].ExpiresAt.Equal(expTime) {
+				t.Fatalf("record 1 mismatch: got expiresAt=%v, want %v", got[1].ExpiresAt, expTime)
+			}
+		})
+	}
+}
+
+func TestRotateTokenDoesNotReviveExpiredToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-token.bin")
+	expiredTok, _ := GenerateToken()
+	if err := WriteTokenRecordsAtomic(path, []TokenRecord{
+		{Token: expiredTok, ExpiresAt: time.Now().Add(-time.Hour)},
+	}); err != nil {
+		t.Fatalf("WriteTokenRecordsAtomic: %v", err)
+	}
+
+	newTok, err := RotateToken(path, time.Hour)
+	if err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+	records, err := LoadTokenRecords(path)
+	if err != nil {
+		t.Fatalf("LoadTokenRecords: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("expected only 1 active record (expired token must not be revived), got %d", len(records))
+	}
+	if !bytes.Equal(records[0].Token[:], newTok[:]) {
+		t.Fatal("remaining record does not match newly rotated token")
+	}
+	if bytes.Equal(records[0].Token[:], expiredTok[:]) {
+		t.Fatal("expired token was revived by rotation")
+	}
+}
+
+func TestLoadOrGenerateTokenRecordsPreservesRotatingPair(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-token.bin")
+	t1, err := LoadOrGenerateToken(path)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateToken: %v", err)
+	}
+	t2, err := RotateToken(path, time.Hour)
+	if err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+
+	records, err := LoadOrGenerateTokenRecords(path)
+	if err != nil {
+		t.Fatalf("LoadOrGenerateTokenRecords: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("expected 2 valid records during grace period, got %d", len(records))
+	}
+	if !bytes.Equal(records[0].Token[:], t1[:]) || !bytes.Equal(records[1].Token[:], t2[:]) {
+		t.Fatal("records did not preserve [old, new] rotating pair")
+	}
+	if records[0].ExpiresAt.IsZero() || records[1].ExpiresAt.IsZero() {
+		t.Fatal("expected non-zero ExpiresAt timestamps on loaded records")
+	}
+}
+

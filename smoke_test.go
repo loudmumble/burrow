@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/loudmumble/burrow/internal/auth"
 	"github.com/loudmumble/burrow/internal/certgen"
 )
 
@@ -141,9 +144,11 @@ func TestSmoke_WebUI_NoTLS(t *testing.T) {
 	port := freePort(t)
 	webuiPort := freePort(t)
 
+	const testToken = "smoke-notls-token-12345"
 	cmd := exec.Command(binary, "server",
 		"-l", fmt.Sprintf("127.0.0.1:%d", port),
 		fmt.Sprintf("--webui=127.0.0.1:%d", webuiPort),
+		"--api-token", testToken,
 		"--no-tls",
 	)
 	cmd.Stdout = os.Stderr
@@ -176,9 +181,11 @@ func TestSmoke_WebUI_DefaultFlag(t *testing.T) {
 	binary := buildBinary(t)
 	port := freePort(t)
 
+	const testToken = "smoke-default-token-12345"
 	cmd := exec.Command(binary, "server",
 		"-l", fmt.Sprintf("127.0.0.1:%d", port),
 		"--webui",
+		"--api-token", testToken,
 		"--no-tls",
 	)
 	cmd.Stdout = os.Stderr
@@ -387,9 +394,65 @@ func TestSmoke_DNS_E2ECrypto(t *testing.T) {
 
 	waitForPort(t, webuiPort, 5*time.Second)
 
+	tokenPath := filepath.Join(homeDir, ".burrow", "auth-token.bin")
+	authTok, err := auth.LoadOrGenerateToken(tokenPath)
+	if err != nil {
+		t.Fatalf("load generated auth token: %v", err)
+	}
+	tokenB64 := base64.StdEncoding.EncodeToString(authTok[:])
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	sessionsURL := fmt.Sprintf("https://127.0.0.1:%d/api/sessions", webuiPort)
+
+	// Unauthenticated DNS agent without --token must be rejected.
+	var unauthStderr bytes.Buffer
+	unauthAgent := exec.Command(binary, "agent",
+		"-t", "dns",
+		"-c", fmt.Sprintf("127.0.0.1:%d", dnsPort),
+	)
+	unauthAgent.Env = append(os.Environ(), "HOME="+homeDir)
+	unauthAgent.Stderr = &unauthStderr
+	if err := unauthAgent.Start(); err != nil {
+		t.Fatalf("start unauth DNS agent: %v", err)
+	}
+
+	var observedRegistration string
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequest("GET", sessionsURL, nil)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		resp, err := client.Do(req)
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			trimmed := strings.TrimSpace(string(body))
+			if trimmed != "[]" && strings.Contains(trimmed, `"id":"`) {
+				observedRegistration = trimmed
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	_ = unauthAgent.Process.Kill()
+	_ = unauthAgent.Wait()
+
+	if observedRegistration != "" {
+		t.Fatalf("unauthenticated DNS agent should not have registered, got: %s", observedRegistration)
+	}
+	if !strings.Contains(unauthStderr.String(), "authenticated e2e encryption requires an auth token") {
+		t.Fatalf("expected unauthenticated DNS agent to attempt auth and fail, stderr=%q", unauthStderr.String())
+	}
+
 	agentCmd := exec.Command(binary, "agent",
 		"-t", "dns",
 		"-c", fmt.Sprintf("127.0.0.1:%d", dnsPort),
+		"--token", tokenB64,
 	)
 	agentCmd.Env = append(os.Environ(), "HOME="+homeDir)
 	agentCmd.Stdout = os.Stderr
@@ -399,13 +462,6 @@ func TestSmoke_DNS_E2ECrypto(t *testing.T) {
 	}
 	defer agentCmd.Process.Kill()
 
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
-	sessionsURL := fmt.Sprintf("https://127.0.0.1:%d/api/sessions", webuiPort)
 	sessions := waitForSessions(t, client, sessionsURL, testToken, 1, 15*time.Second)
 	if !strings.Contains(sessions, `"active":true`) {
 		t.Fatalf("DNS E2E encrypted agent session not active: %s", sessions)

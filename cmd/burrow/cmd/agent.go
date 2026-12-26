@@ -1374,6 +1374,7 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 				socksAck := &protocol.SOCKS5StartAckPayload{
 					SessionID:  socksPayload.SessionID,
 					ListenAddr: listenAddr,
+					RequestID:  socksPayload.RequestID,
 				}
 				if msg.Type == protocol.MsgSOCKS5Start && (socksPayload.Username != "" || socksPayload.Password != "") {
 					socksAck.Error = "authenticated reverse SOCKS5 requests require the authenticated message type"
@@ -1401,12 +1402,6 @@ func commandLoop(ctx context.Context, ctrl net.Conn, sess *mux.Session, serverIP
 				if ln, ok := activeListeners[reverseSOCKS5Key]; ok {
 					ln.Close()
 					delete(activeListeners, reverseSOCKS5Key)
-				}
-
-				socksAck := &protocol.SOCKS5StartAckPayload{
-					SessionID:  socksPayload.SessionID,
-					ListenAddr: listenAddr,
-					RequestID:  socksPayload.RequestID,
 				}
 
 				// Build a full RFC-compliant SOCKS5 server using the proxy package.
