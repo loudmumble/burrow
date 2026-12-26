@@ -2665,6 +2665,20 @@ func (m *Manager) HandleSOCKS5Ack(sessionID, errStr, actualAddr string) {
 }
 
 func (m *Manager) SendSOCKS5Start(sessionID, listenAddr string) error {
+	return m.SendSOCKS5StartWithAuth(sessionID, listenAddr, "", "")
+}
+
+// SendSOCKS5StartWithAuth asks the agent to start a reverse SOCKS5 listener.
+// Non-loopback listeners require credentials and use a version-safe protocol
+// message that older agents cannot interpret as an unauthenticated request.
+func (m *Manager) SendSOCKS5StartWithAuth(sessionID, listenAddr, username, password string) error {
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:1080"
+	}
+	if err := proxy.ValidateSOCKS5ListenAuth(listenAddr, username, password); err != nil {
+		return err
+	}
+
 	ac := m.getConn(sessionID)
 	if ac == nil {
 		return fmt.Errorf("session %s not found", sessionID)
@@ -2672,10 +2686,19 @@ func (m *Manager) SendSOCKS5Start(sessionID, listenAddr string) error {
 	if ac.Ctrl == nil {
 		return fmt.Errorf("session %s has no control stream", sessionID)
 	}
-	msg, err := protocol.EncodeSOCKS5Start(&protocol.SOCKS5StartPayload{
+	payload := &protocol.SOCKS5StartPayload{
 		SessionID:  sessionID,
 		ListenAddr: listenAddr,
-	})
+		Username:   username,
+		Password:   password,
+	}
+	var msg *protocol.Message
+	var err error
+	if username != "" {
+		msg, err = protocol.EncodeSOCKS5StartAuth(payload)
+	} else {
+		msg, err = protocol.EncodeSOCKS5Start(payload)
+	}
 	if err != nil {
 		return fmt.Errorf("encode socks5 start: %w", err)
 	}

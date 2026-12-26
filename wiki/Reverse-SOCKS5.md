@@ -20,7 +20,7 @@ The blocking ack ensures that when `rsocks5 start` returns successfully, the lis
 
 ### TUI
 
-In the session list view, `Ctrl+R` toggles reverse SOCKS5 on the hovered session (`0.0.0.0:1080+(index%20)`), displaying the `E` flag in the session flags column when active.
+In the session list view, `Ctrl+R` toggles reverse SOCKS5 on the hovered session (`127.0.0.1:1080+(index%20)`), displaying the `E` flag in the session flags column when active.
 
 In the session detail view, `Ctrl+R` toggles reverse SOCKS5 on the selected session.
 
@@ -29,17 +29,19 @@ In the session detail view, `Ctrl+R` toggles reverse SOCKS5 on the selected sess
 ```bash
 burrow session use <session-id> [--token <api-token>]
 
-burrow> rsocks5 start 0.0.0.0:1080
+burrow> rsocks5 start
+burrow> rsocks5 start 0.0.0.0:1080 operator strong-password
 burrow> rsocks5 stop
 ```
 
 ### CLI
 
 ```bash
-# Start reverse SOCKS5 on the agent (--token or BURROW_API_TOKEN required)
-burrow session rsocks5 start session-abc123 0.0.0.0:1080 --token <api-token>
+# Start an authenticated network-accessible listener on the agent
+burrow session rsocks5 start session-abc123 0.0.0.0:1080 \
+  --username operator --password strong-password --token <api-token>
 
-# Start with default listen address (0.0.0.0:1080)
+# Start with the default loopback address (127.0.0.1:1080)
 burrow session rsocks5 start session-abc123 --token <api-token>
 
 # Stop reverse SOCKS5
@@ -53,7 +55,7 @@ burrow session rsocks5 stop session-abc123 --token <api-token>
 curl -k -X POST https://127.0.0.1:9099/api/sessions/session-abc123/rsocks5 \
   -H "Authorization: Bearer <token>" \
   -H 'Content-Type: application/json' \
-  -d '{"listen": "0.0.0.0:1080"}'
+  -d '{"listen":"0.0.0.0:1080","username":"operator","password":"strong-password"}'
 
 # Stop reverse SOCKS5
 curl -k -X DELETE https://127.0.0.1:9099/api/sessions/session-abc123/rsocks5 \
@@ -68,6 +70,7 @@ Reverse SOCKS5 uses yamux stream type `0x05` for TCP (`CONNECT`) and `0x07` (`St
 
 ## Security Considerations
 
-- The SOCKS5 listener on the agent has **no authentication** — anyone who can reach that port on the agent host can egress through the **operator's server**
-- Bind to `127.0.0.1:1080` instead of `0.0.0.0:1080` when only local processes on the agent host need access
+- Reverse SOCKS5 defaults to `127.0.0.1:1080`, which limits unauthenticated access to the agent host
+- Non-loopback and wildcard listeners require both a SOCKS5 username and password
+- Use unique, strong credentials whenever clients outside the agent host need access
 - The operator can send a stop command at any time to tear down the listener

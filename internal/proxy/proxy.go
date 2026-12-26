@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,6 +95,34 @@ func DefaultConfig() *Config {
 		ReadTimeout:    30 * time.Second,
 		MaxConnections: 1024,
 	}
+}
+
+// ValidateSOCKS5ListenAuth requires username/password authentication whenever
+// a SOCKS5 listener is reachable beyond the local host. Hostnames are treated
+// as non-loopback because their resolution is external to this boundary.
+func ValidateSOCKS5ListenAuth(listenAddr, username, password string) error {
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid SOCKS5 listen address %q: %w", listenAddr, err)
+	}
+	if (username == "") != (password == "") {
+		return errors.New("username and password must be provided together")
+	}
+
+	loopback := false
+	if zone := strings.LastIndexByte(host, '%'); zone >= 0 {
+		host = host[:zone]
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		loopback = true
+	}
+	if loopback {
+		return nil
+	}
+	if username == "" || password == "" {
+		return errors.New("username and password are required for a non-loopback SOCKS5 listener")
+	}
+	return nil
 }
 
 // SOCKS5 is a fully functional SOCKS5 proxy server.

@@ -1490,7 +1490,7 @@ func (m tuiModel) handleSessionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.doToggleReverseSOCKS5(s.ID, true, 0)
 			}
 			port := m.pickFreeSocksPort(true)
-			m.statusMsg = fmt.Sprintf("Starting reverse SOCKS5 on agent 0.0.0.0:%d...", port)
+			m.statusMsg = fmt.Sprintf("Starting reverse SOCKS5 on agent 127.0.0.1:%d...", port)
 			m.spinning = true
 			return m, m.doToggleReverseSOCKS5(s.ID, false, port)
 		}
@@ -1840,7 +1840,7 @@ func (m tuiModel) handleDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.doToggleReverseSOCKS5(m.selected, true, 0)
 			}
 			port := m.pickFreeSocksPort(true)
-			m.statusMsg = fmt.Sprintf("Starting reverse SOCKS5 on agent 0.0.0.0:%d...", port)
+			m.statusMsg = fmt.Sprintf("Starting reverse SOCKS5 on agent 127.0.0.1:%d...", port)
 			m.spinning = true
 			return m, m.doToggleReverseSOCKS5(m.selected, false, port)
 		}
@@ -3148,7 +3148,7 @@ func (m *tuiModel) doToggleReverseSOCKS5(sessionID string, active bool, port int
 			}
 			return tuiActionDoneMsg("Reverse SOCKS5 stopped")
 		}
-		listenAddr := fmt.Sprintf("0.0.0.0:%d", port)
+		listenAddr := fmt.Sprintf("127.0.0.1:%d", port)
 		if err := mgr.SendSOCKS5Start(sessionID, listenAddr); err != nil {
 			return tuiActionErrMsg{err}
 		}

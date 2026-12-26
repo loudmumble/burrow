@@ -117,6 +117,38 @@ func socks5Connect(proxyAddr, targetAddr string) (net.Conn, error) {
 	return conn, nil
 }
 
+func TestValidateSOCKS5ListenAuth(t *testing.T) {
+	tests := []struct {
+		name       string
+		listenAddr string
+		username   string
+		password   string
+		wantErr    bool
+	}{
+		{name: "IPv4 loopback without auth", listenAddr: "127.0.0.1:1080"},
+		{name: "IPv6 loopback without auth", listenAddr: "[::1]:1080"},
+		{name: "localhost without auth", listenAddr: "localhost:1080", wantErr: true},
+		{name: "loopback with partial auth", listenAddr: "127.0.0.1:1080", username: "operator", wantErr: true},
+		{name: "IPv4 wildcard without auth", listenAddr: "0.0.0.0:1080", wantErr: true},
+		{name: "IPv6 wildcard without auth", listenAddr: "[::]:1080", wantErr: true},
+		{name: "empty wildcard without auth", listenAddr: ":1080", wantErr: true},
+		{name: "external address without auth", listenAddr: "192.0.2.10:1080", wantErr: true},
+		{name: "hostname without auth", listenAddr: "agent.example:1080", wantErr: true},
+		{name: "non-loopback with auth", listenAddr: "0.0.0.0:1080", username: "operator", password: "secret"},
+		{name: "non-loopback missing password", listenAddr: "0.0.0.0:1080", username: "operator", wantErr: true},
+		{name: "malformed address", listenAddr: "0.0.0.0", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateSOCKS5ListenAuth(tt.listenAddr, tt.username, tt.password)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateSOCKS5ListenAuth() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestSOCKS5NoAuth(t *testing.T) {
 	echoAddr := startEchoServer(t)
 	_, proxyAddr := startTestProxy(t, "", "")
