@@ -38,34 +38,38 @@ const (
 
 // Client provides a local SOCKS5 proxy that tunnels through HTTP to the server.
 type Client struct {
-	serverURL     string
-	key           []byte
-	socksAddr     string
-	secure        bool
-	secKeys       *SecureKeys
-	httpClient    *http.Client
-	customHeaders map[string]string
-	logger        *log.Logger
-	listener      net.Listener
-	mu            sync.Mutex
-	connWg        sync.WaitGroup
-	maxRetries    int
-	retryInterval time.Duration
-	bytesIn       atomic.Int64
-	bytesOut      atomic.Int64
-	initErr       error
+	serverURL       string
+	key             []byte
+	socksAddr       string
+	secure          bool
+	secKeys         *SecureKeys
+	secureClientID  string
+	secureServerID  string
+	secureSessionMu sync.Mutex
+	secureSequence  atomic.Uint64
+	httpClient      *http.Client
+	customHeaders   map[string]string
+	logger          *log.Logger
+	listener        net.Listener
+	mu              sync.Mutex
+	connWg          sync.WaitGroup
+	maxRetries      int
+	retryInterval   time.Duration
+	bytesIn         atomic.Int64
+	bytesOut        atomic.Int64
+	initErr         error
 }
 
 // ClientConfig holds configuration for the HTTP tunnel client.
 type ClientConfig struct {
-	ServerURL     string            // Full URL to the tunnel server endpoint
+	ServerURL     string // Full URL to the tunnel server endpoint
 	Key           []byte
 	SocksAddr     string            // Local SOCKS5 listen address
 	Secure        bool              // enable secure mode (AES-GCM, cookie commands, HTML wrapping)
-	CustomHeaders map[string]string  // Extra HTTP headers (User-Agent, etc.) for blending
+	CustomHeaders map[string]string // Extra HTTP headers (User-Agent, etc.) for blending
 	Logger        *log.Logger
-	MaxRetries    int               // Max reconnect attempts (0 = infinite)
-	RetryInterval time.Duration     // Initial reconnect backoff interval
+	MaxRetries    int           // Max reconnect attempts (0 = infinite)
+	RetryInterval time.Duration // Initial reconnect backoff interval
 }
 
 // NewClient creates a new HTTP tunnel client.
@@ -113,6 +117,10 @@ func NewClient(cfg *ClientConfig) *Client {
 			c.initErr = fmt.Errorf("tunnel-client: secure key derivation failed: %w", err)
 		} else {
 			c.secKeys = keys
+			c.secureClientID, err = generateSecureID()
+			if err != nil {
+				c.initErr = fmt.Errorf("tunnel-client: secure session ID generation failed: %w", err)
+			}
 		}
 	}
 
@@ -592,7 +600,55 @@ func (c *Client) setHeaders(req *http.Request) {
 // --- Secure mode client methods ---
 
 func (c *Client) secureRequest(ctx context.Context, cmd SecureCommand, body string) (string, error) {
-	cookieValue, err := EncodeSecureCommand(cmd, c.secKeys.EncKey)
+	if err := c.ensureSecureSession(ctx); err != nil {
+		return "", err
+	}
+
+	sequence := c.secureSequence.Add(1)
+	if sequence == 0 {
+		return "", fmt.Errorf("secure command sequence exhausted")
+	}
+	cmd.ClientID = c.secureClientID
+	cmd.ServerID = c.secureServerID
+	cmd.Sequence = sequence
+	return c.doSecureRequest(ctx, cmd, body)
+}
+
+func (c *Client) ensureSecureSession(ctx context.Context) error {
+	c.secureSessionMu.Lock()
+	defer c.secureSessionMu.Unlock()
+
+	if c.secureServerID != "" {
+		return nil
+	}
+
+	cmd := SecureCommand{Action: ActionPing, ClientID: c.secureClientID}
+	html, err := c.doSecureRequest(ctx, cmd, "")
+	if err != nil {
+		return fmt.Errorf("secure handshake: %w", err)
+	}
+
+	status, data, err := UnwrapSecureResponse(html, c.secKeys.EncKey)
+	if err != nil {
+		return fmt.Errorf("secure handshake response: %w", err)
+	}
+	if status != StatusOK {
+		return fmt.Errorf("secure handshake rejected")
+	}
+
+	var handshake secureHandshakeResponse
+	if err := json.Unmarshal(data, &handshake); err != nil {
+		return fmt.Errorf("secure handshake decode: %w", err)
+	}
+	if handshake.ServerID == "" {
+		return fmt.Errorf("secure handshake returned empty server ID")
+	}
+	c.secureServerID = handshake.ServerID
+	return nil
+}
+
+func (c *Client) doSecureRequest(ctx context.Context, cmd SecureCommand, body string) (string, error) {
+	cookieValue, err := EncodeSecureCommandWithBody(cmd, c.secKeys.EncKey, []byte(body))
 	if err != nil {
 		return "", fmt.Errorf("encode command: %w", err)
 	}

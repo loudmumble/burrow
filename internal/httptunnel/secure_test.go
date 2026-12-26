@@ -3,6 +3,7 @@ package httptunnel
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -116,7 +117,7 @@ func TestSecureCommandRoundtrip(t *testing.T) {
 	tests := []SecureCommand{
 		{Action: ActionPing},
 		{Action: ActionConnect, Target: "192.168.1.50:445"},
-		{Action: ActionSend, SID: "abc123def456"},
+		{Action: ActionSend, SID: "abc123def456", ClientID: "client", ServerID: "server", Sequence: 42},
 		{Action: ActionRecv, SID: "abc123def456"},
 		{Action: ActionDisconnect, SID: "abc123def456"},
 	}
@@ -132,9 +133,29 @@ func TestSecureCommandRoundtrip(t *testing.T) {
 			t.Fatalf("decode %+v: %v", tc, err)
 		}
 
-		if decoded.Action != tc.Action || decoded.Target != tc.Target || decoded.SID != tc.SID {
+		if decoded != tc {
 			t.Fatalf("roundtrip mismatch: got %+v, want %+v", decoded, tc)
 		}
+	}
+}
+
+func TestSecureCommandBindsRequestBody(t *testing.T) {
+	keys, err := DeriveSecureKeys([]byte("command-body-test"))
+	if err != nil {
+		t.Fatalf("derive: %v", err)
+	}
+
+	cmd := SecureCommand{Action: ActionSend, SID: "abc123", ClientID: "client", ServerID: "server", Sequence: 1}
+	body := []byte("authenticated request body")
+	encoded, err := EncodeSecureCommandWithBody(cmd, keys.EncKey, body)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if _, err := DecodeSecureCommandWithBody(encoded, keys.EncKey, body); err != nil {
+		t.Fatalf("decode matching body: %v", err)
+	}
+	if _, err := DecodeSecureCommandWithBody(encoded, keys.EncKey, []byte("different body")); err == nil {
+		t.Fatal("command must reject a substituted request body")
 	}
 }
 
@@ -282,11 +303,10 @@ func TestSecureServerNoCookie(t *testing.T) {
 func TestSecureServerPing(t *testing.T) {
 	key := []byte("ping-test-key")
 	srv, ts := newSecureTestServer(key)
-	_ = srv
 	defer ts.Close()
 
 	keys, _ := DeriveSecureKeys(key)
-	cmd := SecureCommand{Action: ActionPing}
+	cmd := SecureCommand{Action: ActionPing, ClientID: "test-client"}
 	cookieValue, _ := EncodeSecureCommand(cmd, keys.EncKey)
 
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/app", nil)
@@ -310,8 +330,49 @@ func TestSecureServerPing(t *testing.T) {
 	if status != StatusOK {
 		t.Fatalf("expected StatusOK, got %d", status)
 	}
-	if string(data) != "pong" {
-		t.Fatalf("expected 'pong', got %q", data)
+	var handshake secureHandshakeResponse
+	if err := json.Unmarshal(data, &handshake); err != nil {
+		t.Fatalf("decode handshake: %v", err)
+	}
+	if handshake.ServerID != srv.secureServerID {
+		t.Fatalf("server ID mismatch: got %q, want %q", handshake.ServerID, srv.secureServerID)
+	}
+}
+
+func TestSecureReplayWindow(t *testing.T) {
+	srv := NewServer(&ServerConfig{Key: []byte("replay-window-test"), Secure: true})
+	command := func(sequence uint64) SecureCommand {
+		return SecureCommand{
+			Action:   ActionPing,
+			ClientID: "test-client",
+			ServerID: srv.secureServerID,
+			Sequence: sequence,
+		}
+	}
+
+	if !srv.acceptSecureCommand(command(1)) {
+		t.Fatal("first command should be accepted")
+	}
+	if srv.acceptSecureCommand(command(1)) {
+		t.Fatal("duplicate command should be rejected")
+	}
+	if !srv.acceptSecureCommand(command(3)) || !srv.acceptSecureCommand(command(2)) {
+		t.Fatal("fresh out-of-order commands inside the replay window should be accepted")
+	}
+	if srv.acceptSecureCommand(command(2)) {
+		t.Fatal("out-of-order duplicate should be rejected")
+	}
+	if !srv.acceptSecureCommand(command(66)) {
+		t.Fatal("new command should advance the replay window")
+	}
+	if srv.acceptSecureCommand(command(1)) {
+		t.Fatal("command older than the replay window should be rejected")
+	}
+
+	wrongServer := command(67)
+	wrongServer.ServerID = "previous-server-instance"
+	if srv.acceptSecureCommand(wrongServer) {
+		t.Fatal("command from another server instance should be rejected")
 	}
 }
 

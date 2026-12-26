@@ -14,18 +14,34 @@ import (
 	"time"
 )
 
+const (
+	secureReplayWindowSize = 64
+	maxSecureClients       = 4096
+	maxSecureRequestBody   = 16 << 20
+)
+
 // Server handles HTTP requests and relays TCP connections to internal hosts.
 // Runs on the TARGET machine. Accepts inbound HTTP from the attacker.
 type Server struct {
-	listenAddr string
-	key        []byte
-	path       string // URL path for tunnel endpoint (default "/b")
-	secure     bool   // secure mode: AES-GCM, cookie commands, HTML wrapping
-	secKeys    *SecureKeys
-	sessions   sync.Map
-	logger     *log.Logger
-	httpServer *http.Server
-	initErr    error
+	listenAddr     string
+	key            []byte
+	path           string // URL path for tunnel endpoint (default "/b")
+	secure         bool   // secure mode: AES-GCM, cookie commands, HTML wrapping
+	secKeys        *SecureKeys
+	secureServerID string
+	secureReplayMu sync.Mutex
+	secureReplay   map[string]secureReplayWindow
+	sessions       sync.Map
+	logger         *log.Logger
+	httpServer     *http.Server
+	initErr        error
+}
+
+// secureReplayWindow tracks a fixed-width sequence window for one client.
+// Bit zero represents maxSequence; older accepted sequences occupy higher bits.
+type secureReplayWindow struct {
+	maxSequence uint64
+	seen        uint64
 }
 
 // tcpSession tracks an individual relayed TCP connection.
@@ -78,6 +94,12 @@ func NewServer(cfg *ServerConfig) *Server {
 			s.initErr = fmt.Errorf("tunnel-server: secure key derivation failed: %w", err)
 		} else {
 			s.secKeys = keys
+			s.secureServerID, err = generateSecureID()
+			if err != nil {
+				s.initErr = fmt.Errorf("tunnel-server: secure session ID generation failed: %w", err)
+			} else {
+				s.secureReplay = make(map[string]secureReplayWindow)
+			}
 		}
 	}
 
@@ -186,18 +208,33 @@ func (s *Server) handleSecureTunnel(w http.ResponseWriter, r *http.Request) {
 	cookie, err := r.Cookie(s.secKeys.CookieName)
 	if err != nil {
 		// No valid cookie — return cover page (looks like normal 200)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, WrapSecureEmpty())
+		s.writeSecureCover(w)
 		return
 	}
 
-	cmd, err := DecodeSecureCommand(cookie.Value, s.secKeys.EncKey)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxSecureRequestBody+1))
+	if err != nil || len(body) > maxSecureRequestBody {
+		s.writeSecureCover(w)
+		return
+	}
+
+	cmd, err := DecodeSecureCommandWithBody(cookie.Value, s.secKeys.EncKey, body)
 	if err != nil {
 		s.logger.Printf("[tunnel-server-secure] decode command error: %v", err)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, WrapSecureEmpty())
+		s.writeSecureCover(w)
+		return
+	}
+
+	// The unactioned handshake discloses only this process's encrypted instance
+	// ID. Every command that can affect a tunnel must pass the replay check below.
+	if cmd.Action == ActionPing && cmd.ClientID != "" && cmd.ServerID == "" && cmd.Sequence == 0 && len(body) == 0 {
+		s.handleSecureHandshake(w)
+		return
+	}
+
+	if !s.acceptSecureCommand(cmd) {
+		s.logger.Printf("[tunnel-server-secure] rejected stale or replayed command")
+		s.writeSecureCover(w)
 		return
 	}
 
@@ -205,7 +242,7 @@ func (s *Server) handleSecureTunnel(w http.ResponseWriter, r *http.Request) {
 	case ActionConnect:
 		s.handleSecureConnect(w, cmd.Target)
 	case ActionSend:
-		s.handleSecureSend(w, r, cmd.SID)
+		s.handleSecureSend(w, body, cmd.SID)
 	case ActionRecv:
 		s.handleSecureRecv(w, cmd.SID)
 	case ActionDisconnect:
@@ -213,10 +250,79 @@ func (s *Server) handleSecureTunnel(w http.ResponseWriter, r *http.Request) {
 	case ActionPing:
 		s.handleSecurePing(w)
 	default:
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, WrapSecureEmpty())
+		s.writeSecureCover(w)
 	}
+}
+
+func (s *Server) writeSecureCover(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, WrapSecureEmpty())
+}
+
+func (s *Server) handleSecureHandshake(w http.ResponseWriter) {
+	data, err := json.Marshal(secureHandshakeResponse{ServerID: s.secureServerID})
+	if err != nil {
+		s.writeSecureCover(w)
+		return
+	}
+	html, err := WrapSecureResponse(data, StatusOK, s.secKeys.EncKey)
+	if err != nil {
+		s.writeSecureCover(w)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, html)
+}
+
+// acceptSecureCommand atomically accepts each authenticated sequence once.
+// Newer commands advance the window, recent out-of-order commands are allowed,
+// and duplicate or older commands are rejected before any action is dispatched.
+func (s *Server) acceptSecureCommand(cmd SecureCommand) bool {
+	if cmd.ClientID == "" || len(cmd.ClientID) > 128 || cmd.Sequence == 0 ||
+		subtle.ConstantTimeCompare([]byte(cmd.ServerID), []byte(s.secureServerID)) != 1 {
+		return false
+	}
+
+	s.secureReplayMu.Lock()
+	defer s.secureReplayMu.Unlock()
+
+	window, ok := s.secureReplay[cmd.ClientID]
+	if !ok {
+		if len(s.secureReplay) >= maxSecureClients {
+			return false
+		}
+		s.secureReplay[cmd.ClientID] = secureReplayWindow{
+			maxSequence: cmd.Sequence,
+			seen:        1,
+		}
+		return true
+	}
+
+	if cmd.Sequence > window.maxSequence {
+		advance := cmd.Sequence - window.maxSequence
+		if advance >= secureReplayWindowSize {
+			window.seen = 1
+		} else {
+			window.seen = (window.seen << uint(advance)) | 1
+		}
+		window.maxSequence = cmd.Sequence
+		s.secureReplay[cmd.ClientID] = window
+		return true
+	}
+
+	age := window.maxSequence - cmd.Sequence
+	if age >= secureReplayWindowSize {
+		return false
+	}
+	mask := uint64(1) << uint(age)
+	if window.seen&mask != 0 {
+		return false
+	}
+	window.seen |= mask
+	s.secureReplay[cmd.ClientID] = window
+	return true
 }
 
 func (s *Server) handleSecureConnect(w http.ResponseWriter, target string) {
@@ -272,7 +378,7 @@ func (s *Server) handleSecureConnect(w http.ResponseWriter, target string) {
 	fmt.Fprint(w, html)
 }
 
-func (s *Server) handleSecureSend(w http.ResponseWriter, r *http.Request, sid string) {
+func (s *Server) handleSecureSend(w http.ResponseWriter, body []byte, sid string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
 	val, ok := s.sessions.Load(sid)
@@ -283,14 +389,6 @@ func (s *Server) handleSecureSend(w http.ResponseWriter, r *http.Request, sid st
 		return
 	}
 	sess := val.(*tcpSession)
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	if err != nil {
-		html, _ := WrapSecureResponse([]byte("read body failed"), StatusError, s.secKeys.EncKey)
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, html)
-		return
-	}
 
 	data, err := DecodeSecurePayload(string(body), s.secKeys.EncKey)
 	if err != nil {
