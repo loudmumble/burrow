@@ -101,6 +101,7 @@ type AgentConn struct {
 	socksReady      chan error
 	socksRequestID  string
 	rsocksAddr      string // agent-side reverse SOCKS5 listen address, empty if not active
+	rsocksGen       uint64 // incremented on every reverse SOCKS5 activation/deactivation
 	execResults           map[string]chan *protocol.ExecResponsePayload
 	downloadResults       map[string]chan *protocol.FileDownloadResponsePayload
 	uploadResults         map[string]chan *protocol.FileUploadResponsePayload
@@ -2667,12 +2668,15 @@ func (m *Manager) HandleSOCKS5Ack(sessionID, requestID, errStr, actualAddr strin
 	var ackErr error
 	if errStr != "" {
 		ac.rsocksAddr = ""
+		ac.rsocksGen++
 		ackErr = fmt.Errorf("%s", errStr)
 	} else if actualAddr == "" {
 		ac.rsocksAddr = ""
+		ac.rsocksGen++
 		ackErr = fmt.Errorf("agent returned an empty reverse SOCKS5 listen address")
 	} else {
 		ac.rsocksAddr = actualAddr
+		ac.rsocksGen++
 	}
 	ac.mu.Unlock()
 	select {
@@ -2777,6 +2781,7 @@ func (m *Manager) SendSOCKS5StartWithAuth(sessionID, listenAddr, username, passw
 			ac.socksReady = nil
 			ac.socksRequestID = ""
 			ac.rsocksAddr = ""
+			ac.rsocksGen++
 			ac.mu.Unlock()
 			return fmt.Errorf("reverse SOCKS5 start timed out: agent did not respond in 15s")
 		}
@@ -2806,19 +2811,25 @@ func (m *Manager) SendSOCKS5Stop(sessionID string) error {
 	if err != nil {
 		return fmt.Errorf("encode socks5 stop: %w", err)
 	}
+	var ready chan error
+	// Keep writeMu held across the state clear so a concurrent SendSOCKS5StartWithAuth
+	// cannot write a replacement start before stop clears the prior state.
 	ac.writeMu.Lock()
 	err = ac.writeCtrlMsg(msg)
-	ac.writeMu.Unlock()
 	if err == nil {
 		// Clear only after confirmed delivery; if write fails, the agent is still
 		// running the listener and the server must keep rsocksAddr set so the UI
 		// reflects the real state.
 		ac.mu.Lock()
-		ready := ac.socksReady
+		ready = ac.socksReady
 		ac.socksReady = nil
 		ac.socksRequestID = ""
 		ac.rsocksAddr = ""
+		ac.rsocksGen++
 		ac.mu.Unlock()
+	}
+	ac.writeMu.Unlock()
+	if err == nil {
 		if ready != nil {
 			select {
 			case ready <- fmt.Errorf("reverse SOCKS5 start canceled by stop"):
@@ -2833,13 +2844,30 @@ func (m *Manager) SendSOCKS5Stop(sessionID string) error {
 
 // IsReverseSOCKS5Active returns true if reverse SOCKS5 is running on the agent for this session.
 func (m *Manager) IsReverseSOCKS5Active(sessionID string) bool {
+	_, active := m.ReverseSOCKS5Activation(sessionID)
+	return active
+}
+
+// ReverseSOCKS5Activation returns the current reverse SOCKS5 activation generation
+// and whether reverse SOCKS5 is active for sessionID.
+func (m *Manager) ReverseSOCKS5Activation(sessionID string) (uint64, bool) {
 	ac := m.getConn(sessionID)
 	if ac == nil {
-		return false
+		return 0, false
 	}
 	ac.mu.RLock()
 	defer ac.mu.RUnlock()
-	return ac.rsocksAddr != ""
+	if ac.rsocksAddr == "" {
+		return 0, false
+	}
+	return ac.rsocksGen, true
+}
+
+// IsReverseSOCKS5ActivationCurrent returns true only if reverse SOCKS5 is still
+// active on sessionID with the exact same activation generation gen.
+func (m *Manager) IsReverseSOCKS5ActivationCurrent(sessionID string, gen uint64) bool {
+	currentGen, active := m.ReverseSOCKS5Activation(sessionID)
+	return active && currentGen == gen
 }
 
 // ReverseSOCKS5Addr returns the agent-side listen address for reverse SOCKS5, or empty string.
