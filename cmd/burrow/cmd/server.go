@@ -72,11 +72,60 @@ func (s *swappableWriter) Set(w io.Writer) {
 }
 
 var (
-	serverLogSwappable    = &swappableWriter{w: os.Stdout}
-	serverErrLogSwappable = &swappableWriter{w: os.Stderr}
+	serverLogSwappable              = &swappableWriter{w: os.Stdout}
+	serverErrLogSwappable           = &swappableWriter{w: os.Stderr}
 	serverLog             io.Writer = serverLogSwappable
 	serverErrLog          io.Writer = serverErrLogSwappable
 )
+
+func openServerLogFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("inspect log file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("log file is not a regular file")
+	}
+	if perm := info.Mode().Perm(); perm&0077 != 0 {
+		f.Close()
+		return nil, fmt.Errorf("log file permissions %04o allow group or other access", perm)
+	}
+
+	return f, nil
+}
+
+func canDisplayGeneratedAPIToken(output *os.File, daemonChild bool) bool {
+	if daemonChild {
+		return false
+	}
+	info, err := output.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func logManagementStartupInfo(w io.Writer, scheme, webAddr string, enableAPI, webuiEnabled bool) {
+	if enableAPI {
+		fmt.Fprintln(w, "\n[!] ========================================")
+		if webuiEnabled {
+			fmt.Fprintln(w, "[!] WebUI & API ENABLED")
+			fmt.Fprintf(w, "[!] URL: %s://%s/\n", scheme, webAddr)
+		} else {
+			fmt.Fprintln(w, "[!] MCP API ENABLED")
+			fmt.Fprintf(w, "[!] Endpoint: %s://%s/api\n", scheme, webAddr)
+		}
+		fmt.Fprintln(w, "[!] API credentials are omitted from logs.")
+		fmt.Fprintln(w, "[!] ========================================")
+	} else if webuiEnabled {
+		fmt.Fprintf(w, "\n[*] WebUI: %s://%s/\n", scheme, webAddr)
+		fmt.Fprintln(w, "[*] API credentials are omitted from logs.")
+	}
+}
 
 // tuiLogCapture captures log output for the TUI log panel.
 // Mention stdlib to prevent unused import
@@ -132,7 +181,7 @@ func init() {
 	serverCmd.Flags().String("cert", "", "Path to TLS certificate PEM file")
 	serverCmd.Flags().String("key", "", "Path to TLS private key PEM file")
 	serverCmd.Flags().Bool("mcp-api", false, "Enable agent REST API for MCP server integration")
-	serverCmd.Flags().String("api-token", "", "Token for API authentication (auto-generated if empty)")
+	serverCmd.Flags().String("api-token", "", "Token for API authentication (auto-generated only for interactive startup)")
 	serverCmd.Flags().String("webui", "", "Enable WebUI dashboard (default: 127.0.0.1:9099)")
 	serverCmd.Flags().Lookup("webui").NoOptDefVal = "127.0.0.1:9099"
 	serverCmd.Flags().String("config", "", "Path to YAML configuration file")
@@ -255,12 +304,12 @@ func runServer(cmd *cobra.Command, _ []string) {
 	webuiEnabled := webuiAddr != ""
 
 	// Set up log file and TUI log capture BEFORE spawning any background goroutines
-	// so serverLog/serverErrLog writes are race-free and startup info (including
-	// WebUI URL & API token) is captured in the TUI log panel.
+	// so serverLog/serverErrLog writes are race-free and non-sensitive startup info
+	// is captured in the TUI log panel.
 	var logFile *os.File
 	if logFilePath != "" {
 		var openErr error
-		logFile, openErr = os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		logFile, openErr = openServerLogFile(logFilePath)
 		if openErr != nil {
 			fmt.Fprintf(os.Stderr, "[!] Failed to open log file: %v\n", openErr)
 			os.Exit(1)
@@ -488,29 +537,25 @@ func runServer(cmd *cobra.Command, _ []string) {
 	}
 
 	if enableAPI || webuiEnabled || tuiEnabled {
+		generatedAPIToken := false
 		if apiToken == "" {
+			if !canDisplayGeneratedAPIToken(os.Stdout, daemon.IsChild()) {
+				fmt.Fprintln(os.Stderr, "[!] An explicit API token is required when startup output is not an interactive terminal; set --api-token or api_token in the server config")
+				os.Exit(1)
+			}
 			b := make([]byte, 16)
 			if _, err := rand.Read(b); err != nil {
 				fmt.Fprintf(os.Stderr, "[!] Failed to generate API token: %v\n", err)
 				os.Exit(1)
 			}
 			apiToken = hex.EncodeToString(b)
+			generatedAPIToken = true
 		}
-		if enableAPI {
-			fmt.Fprintf(serverLog, "\n[!] ========================================\n")
-			if webuiEnabled {
-				fmt.Fprintf(serverLog, "[!] WebUI & API ENABLED\n")
-				fmt.Fprintf(serverLog, "[!] URL: %s://%s/?token=%s\n", scheme, webAddr, apiToken)
-			} else {
-				fmt.Fprintf(serverLog, "[!] MCP API ENABLED\n")
-				fmt.Fprintf(serverLog, "[!] Endpoint: %s://%s/api\n", scheme, webAddr)
-			}
-			fmt.Fprintf(serverLog, "[!] API Token: %s\n", apiToken)
-			fmt.Fprintf(serverLog, "[!] Keep this token secret. It is required to interact with the API.\n")
-			fmt.Fprintf(serverLog, "[!] ========================================\n\n")
-		} else if webuiEnabled {
-			fmt.Fprintf(serverLog, "\n[*] WebUI: %s://%s/?token=%s\n", scheme, webAddr, apiToken)
-			fmt.Fprintf(serverLog, "[*] API Token: %s\n\n", apiToken)
+
+		logManagementStartupInfo(serverLog, scheme, webAddr, enableAPI, webuiEnabled)
+		if generatedAPIToken {
+			fmt.Fprintf(os.Stdout, "\n[!] Generated API token (displayed once): %s\n", apiToken)
+			fmt.Fprintln(os.Stdout, "[!] Enter this token in the WebUI or send it as a Bearer token.")
 		}
 
 		events := web.NewEventBus()
