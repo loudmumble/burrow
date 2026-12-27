@@ -43,6 +43,25 @@ func (t failClosedTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, t.err
 }
 
+type httpStatusError struct {
+	statusCode int
+	msg        string
+}
+
+func (e *httpStatusError) Error() string {
+	return e.msg
+}
+
+func isPermanentReportError(err error) bool {
+	var statusErr *httpStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.statusCode >= 400 && statusErr.statusCode < 500 &&
+		statusErr.statusCode != http.StatusRequestTimeout &&
+		statusErr.statusCode != http.StatusTooManyRequests
+}
+
 // Task represents a task assigned to Burrow from the Marshald task queue.
 type Task struct {
 	TaskID        string   `json:"task_id"`
@@ -87,10 +106,11 @@ type Client struct {
 // When TLS credentials are configured via BURROW_TLS_CERT/KEY/CA or present at
 // <dataDir>/svid/{cert.pem,key.pem,ca.pem}, the client wires a hot-reloading
 // TLS 1.3 mTLS transport that automatically picks up rotated certificates on
-// disk. If explicit or partial TLS credentials fail to load, the client fails
-// closed on all requests instead of falling back to system roots. When
-// MARSHALD_API_TOKEN is set, it is attached as a Bearer token on HTTPS requests
-// only.
+// disk and requires HTTPS for initial requests and redirects. If explicit or
+// partial TLS credentials fail to load (or marshaldURL is non-HTTPS when mTLS
+// is configured), the client fails closed on all requests instead of falling
+// back to system roots or cleartext HTTP. When MARSHALD_API_TOKEN is set, it is
+// attached as a Bearer token on HTTPS requests only.
 func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 	marshaldURL = strings.TrimRight(strings.TrimSpace(marshaldURL), "/")
 	if marshaldURL == "" {
@@ -103,7 +123,16 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 		rt        http.RoundTripper
 		transport *http.Transport
 	)
-	tlsCfg, reloader, certPath, keyPath, tlsErr := buildClientTLS(dataDir)
+	tlsCfg, reloader, certPath, keyPath, certMod, keyMod, tlsErr := buildClientTLS(dataDir)
+	if tlsErr == nil && tlsCfg != nil {
+		if u, parseErr := url.Parse(marshaldURL); parseErr != nil || !strings.EqualFold(u.Scheme, "https") {
+			scheme := ""
+			if u != nil {
+				scheme = u.Scheme
+			}
+			tlsErr = fmt.Errorf("marshald: refusing non-HTTPS scheme %q when mTLS credentials are configured", scheme)
+		}
+	}
 	if tlsErr != nil {
 		slog.Error("marshald: TLS configuration error; client will fail closed", "err", tlsErr)
 		rt = failClosedTransport{err: tlsErr}
@@ -119,6 +148,8 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 		rt = transport
 	}
 
+	requireHTTPS := (tlsErr == nil && tlsCfg != nil) || token != ""
+
 	c := &Client{
 		marshaldURL: marshaldURL,
 		dataDir:     dataDir,
@@ -131,8 +162,8 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 				if len(via) >= 10 {
 					return errors.New("marshald: stopped after 10 redirects")
 				}
-				if (token != "" || req.Header.Get("Authorization") != "") && !strings.EqualFold(req.URL.Scheme, "https") {
-					return fmt.Errorf("marshald: refusing redirect to non-HTTPS scheme %q with bearer token", req.URL.Scheme)
+				if (requireHTTPS || req.Header.Get("Authorization") != "") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("marshald: refusing redirect to non-HTTPS scheme %q", req.URL.Scheme)
 				}
 				return nil
 			},
@@ -144,13 +175,9 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 		tlsErr:      tlsErr,
 	}
 
-	if tlsCfg != nil && reloader != nil {
-		if ci, err := os.Stat(certPath); err == nil {
-			c.certModTime = ci.ModTime()
-		}
-		if ki, err := os.Stat(keyPath); err == nil {
-			c.keyModTime = ki.ModTime()
-		}
+	if tlsErr == nil && tlsCfg != nil && reloader != nil {
+		c.certModTime = certMod
+		c.keyModTime = keyMod
 		origGetClientCert := tlsCfg.GetClientCertificate
 		tlsCfg.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			c.maybeReloadCert()
@@ -210,37 +237,46 @@ func resolveTLSPaths(dataDir string) (certPath, keyPath, caPath string, configur
 	return c, k, ca, true, nil
 }
 
-func buildClientTLS(dataDir string) (*tls.Config, *mtls.CertReloader, string, string, error) {
+func buildClientTLS(dataDir string) (*tls.Config, *mtls.CertReloader, string, string, time.Time, time.Time, error) {
 	certPath, keyPath, caPath, configured, err := resolveTLSPaths(dataDir)
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, "", "", time.Time{}, time.Time{}, err
 	}
 	if !configured {
-		return nil, nil, "", "", nil
+		return nil, nil, "", "", time.Time{}, time.Time{}, nil
 	}
 	caPEM, err := os.ReadFile(caPath)
 	if err != nil {
-		return nil, nil, "", "", fmt.Errorf("marshald: read CA file %s: %w", caPath, err)
+		return nil, nil, "", "", time.Time{}, time.Time{}, fmt.Errorf("marshald: read CA file %s: %w", caPath, err)
 	}
 	pool, err := mtls.LoadCertPool(caPEM)
 	if err != nil {
-		return nil, nil, "", "", fmt.Errorf("marshald: invalid CA PEM %s: %w", caPath, err)
+		return nil, nil, "", "", time.Time{}, time.Time{}, fmt.Errorf("marshald: invalid CA PEM %s: %w", caPath, err)
+	}
+	var certMod, keyMod time.Time
+	if ci, statErr := os.Stat(certPath); statErr == nil {
+		certMod = ci.ModTime()
+	}
+	if ki, statErr := os.Stat(keyPath); statErr == nil {
+		keyMod = ki.ModTime()
 	}
 	reloader, err := mtls.NewCertReloader(certPath, keyPath)
 	if err != nil {
-		return nil, nil, "", "", fmt.Errorf("marshald: load client cert/key (%s, %s): %w", certPath, keyPath, err)
+		return nil, nil, "", "", time.Time{}, time.Time{}, fmt.Errorf("marshald: load client cert/key (%s, %s): %w", certPath, keyPath, err)
 	}
 	cfg, err := mtls.DynamicClientConfig(reloader, pool, "")
 	if err != nil {
-		return nil, nil, "", "", fmt.Errorf("marshald: build mTLS client config: %w", err)
+		return nil, nil, "", "", time.Time{}, time.Time{}, fmt.Errorf("marshald: build mTLS client config: %w", err)
 	}
-	return cfg, reloader, certPath, keyPath, nil
+	return cfg, reloader, certPath, keyPath, certMod, keyMod, nil
 }
 
 func (c *Client) maybeReloadCert() {
 	if c == nil || c.reloader == nil || c.tlsCertPath == "" || c.tlsKeyPath == "" {
 		return
 	}
+	c.certMu.Lock()
+	defer c.certMu.Unlock()
 	cInfo, cErr := os.Stat(c.tlsCertPath)
 	kInfo, kErr := os.Stat(c.tlsKeyPath)
 	if cErr != nil || kErr != nil {
@@ -248,9 +284,6 @@ func (c *Client) maybeReloadCert() {
 	}
 	cMod := cInfo.ModTime()
 	kMod := kInfo.ModTime()
-
-	c.certMu.Lock()
-	defer c.certMu.Unlock()
 	if cMod.Equal(c.certModTime) && kMod.Equal(c.keyModTime) {
 		return
 	}
@@ -279,15 +312,18 @@ func (c *Client) ReloadCert() error {
 	}
 	c.certMu.Lock()
 	defer c.certMu.Unlock()
+	var cMod, kMod time.Time
+	if ci, err := os.Stat(c.tlsCertPath); err == nil {
+		cMod = ci.ModTime()
+	}
+	if ki, err := os.Stat(c.tlsKeyPath); err == nil {
+		kMod = ki.ModTime()
+	}
 	if err := c.reloader.Reload(); err != nil {
 		return err
 	}
-	if ci, err := os.Stat(c.tlsCertPath); err == nil {
-		c.certModTime = ci.ModTime()
-	}
-	if ki, err := os.Stat(c.tlsKeyPath); err == nil {
-		c.keyModTime = ki.ModTime()
-	}
+	c.certModTime = cMod
+	c.keyModTime = kMod
 	if c.transport != nil {
 		c.transport.CloseIdleConnections()
 	}
@@ -341,6 +377,9 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body 
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	if c.reloader != nil && !strings.EqualFold(req.URL.Scheme, "https") {
+		return nil, fmt.Errorf("marshald: refusing request over non-HTTPS scheme %q when mTLS is configured", req.URL.Scheme)
 	}
 	if c.token != "" {
 		if !strings.EqualFold(req.URL.Scheme, "https") {
@@ -593,10 +632,15 @@ func (c *Client) transitionTask(ctx context.Context, taskID, action, output stri
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("marshald task %s %s: HTTP %d: %s", taskID, action, resp.StatusCode, strings.TrimSpace(string(data)))
+		return &httpStatusError{
+			statusCode: resp.StatusCode,
+			msg:        fmt.Sprintf("marshald task %s %s: HTTP %d: %s", taskID, action, resp.StatusCode, strings.TrimSpace(string(data))),
+		}
 	}
 	return nil
 }
+
+const maxPendingReports = 64
 
 type pendingReport struct {
 	taskID    string
@@ -654,45 +698,78 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 		c.RegisterContext(ctx)
 	}
 
+	flushTimeout := interval / 2
+	if flushTimeout < 2*time.Second {
+		flushTimeout = 2 * time.Second
+	}
+	if flushTimeout > 5*time.Second {
+		flushTimeout = 5 * time.Second
+	}
+
 	var pending []pendingReport
 
-	sendReport := func(taskID string, completed bool, payload string) error {
+	sendReport := func(repCtx context.Context, taskID string, completed bool, payload string) error {
 		if completed {
-			return c.CompleteTask(ctx, taskID, payload)
+			return c.CompleteTask(repCtx, taskID, payload)
 		}
-		return c.FailTask(ctx, taskID, payload)
+		return c.FailTask(repCtx, taskID, payload)
 	}
 
 	flushPending := func() {
 		if len(pending) == 0 || ctx.Err() != nil {
 			return
 		}
+		flushCtx, cancel := context.WithTimeout(ctx, flushTimeout)
+		defer cancel()
+
 		now := time.Now()
-		remaining := pending[:0]
-		for _, p := range pending {
-			if ctx.Err() != nil {
-				remaining = append(remaining, p)
-				continue
+		var unattempted []pendingReport
+		var deferred []pendingReport
+		for i, p := range pending {
+			if ctx.Err() != nil || flushCtx.Err() != nil {
+				unattempted = append(unattempted, pending[i:]...)
+				break
 			}
 			if now.Before(p.nextRetry) {
-				remaining = append(remaining, p)
+				deferred = append(deferred, p)
 				continue
 			}
-			if err := sendReport(p.taskID, p.completed, p.payload); err != nil {
+			if err := sendReport(flushCtx, p.taskID, p.completed, p.payload); err != nil {
+				if ctx.Err() != nil {
+					unattempted = append(unattempted, pending[i:]...)
+					break
+				}
+				if isPermanentReportError(err) {
+					slog.Warn("marshald worker: terminal report permanently rejected; dropping",
+						"task_id", p.taskID, "completed", p.completed, "attempts", p.attempts+1, "err", err)
+					continue
+				}
 				p.attempts++
 				p.nextRetry = time.Now().Add(reportBackoff(interval, p.attempts))
 				slog.Warn("marshald worker: terminal report retry failed",
 					"task_id", p.taskID, "completed", p.completed, "attempts", p.attempts, "err", err)
-				remaining = append(remaining, p)
+				deferred = append(deferred, p)
 				continue
 			}
 		}
+		remaining := pending[:0]
+		remaining = append(remaining, unattempted...)
+		remaining = append(remaining, deferred...)
+		clear(pending[len(remaining):])
 		pending = remaining
 	}
 
 	recordTerminal := func(taskID string, completed bool, payload string) {
-		if err := sendReport(taskID, completed, payload); err != nil {
+		repCtx, cancel := context.WithTimeout(ctx, flushTimeout)
+		err := sendReport(repCtx, taskID, completed, payload)
+		cancel()
+		if err != nil {
 			if ctx.Err() != nil {
+				return
+			}
+			if isPermanentReportError(err) {
+				slog.Warn("marshald worker: terminal report permanently rejected; dropping",
+					"task_id", taskID, "completed", completed, "err", err)
 				return
 			}
 			slog.Warn("marshald worker: terminal report failed; queued for retry",
@@ -717,10 +794,6 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 				return
 			}
 		}
-		flushPending()
-		if ctx.Err() != nil {
-			return
-		}
 		if err := c.Heartbeat(ctx); err != nil && ctx.Err() == nil {
 			if errors.Is(err, errAgentNotFound) {
 				slog.Warn("marshald worker: cached agent ID rejected by server; re-registering", "err", err)
@@ -732,6 +805,15 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 			} else {
 				slog.Warn("marshald worker: heartbeat failed", "err", err)
 			}
+		}
+		flushPending()
+		if ctx.Err() != nil {
+			return
+		}
+		if len(pending) >= maxPendingReports {
+			slog.Warn("marshald worker: pending report backlog full; pausing task polling",
+				"pending", len(pending), "limit", maxPendingReports)
+			return
 		}
 		tasks, err := c.PollPendingTasks(ctx)
 		if err != nil {
@@ -749,6 +831,11 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 		for _, task := range tasks {
 			if ctx.Err() != nil {
 				return
+			}
+			if len(pending) >= maxPendingReports {
+				slog.Warn("marshald worker: pending report backlog full; pausing task acceptance",
+					"pending", len(pending), "limit", maxPendingReports)
+				break
 			}
 			if hasPendingReport(pending, task.TaskID) {
 				continue
