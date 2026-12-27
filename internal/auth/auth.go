@@ -360,7 +360,9 @@ func LoadOrGenerateTokenRecords(path string) ([]TokenRecord, error) {
 				ExpiresAt: now.Add(DefaultTokenExpiry),
 			}
 			copy(rec.Token[:], data)
-			_ = WriteTokenRecordsAtomic(path, []TokenRecord{rec})
+			if err := WriteTokenRecordsAtomic(path, []TokenRecord{rec}); err != nil {
+				return nil, fmt.Errorf("upgrade legacy token: %w", err)
+			}
 			return []TokenRecord{rec}, nil
 		}
 	}

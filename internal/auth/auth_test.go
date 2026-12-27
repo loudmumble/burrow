@@ -458,3 +458,27 @@ func TestLoadOrGenerateTokenRecordsPreservesRotatingPair(t *testing.T) {
 	}
 }
 
+func TestLoadOrGenerateTokenRecordsFailsClosedOnUnwritableLegacyFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping permission test when running as root")
+	}
+	dir := filepath.Join(t.TempDir(), "ro-dir")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	tok, _ := GenerateToken()
+	path := filepath.Join(dir, "auth-token.bin")
+	if err := os.WriteFile(path, tok[:], 0600); err != nil {
+		t.Fatalf("WriteFile legacy token: %v", err)
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatalf("Chmod dir read-only: %v", err)
+	}
+	defer os.Chmod(dir, 0700)
+
+	if _, err := LoadOrGenerateTokenRecords(path); err == nil {
+		t.Fatal("expected error when legacy 32-byte token cannot be atomically migrated")
+	}
+}
+
+

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/loudmumble/burrow/internal/auth"
 	"github.com/loudmumble/burrow/internal/certgen"
 	"github.com/loudmumble/burrow/internal/transport"
+	_ "github.com/loudmumble/burrow/internal/transport/dns"
 	_ "github.com/loudmumble/burrow/internal/transport/raw"
 )
 
@@ -332,6 +334,47 @@ func TestManagerRotationGracePreservedAndEnforcesExpiry(t *testing.T) {
 		t.Fatalf("newest token rejected after old token expired: %v", err)
 	}
 }
+
+func TestManagerLazyCleartextTokenInitOnDNSAdd(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cert, err := certgen.GenerateSelfSigned("burrow-test", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateSelfSigned: %v", err)
+	}
+	baseTLS := &tls.Config{Certificates: []tls.Certificate{cert}}
+
+	certDir := filepath.Join(t.TempDir(), "burrow-state")
+	tokenPath := filepath.Join(certDir, "auth-token.bin")
+
+	mgr := New(ctx, baseTLS, func(conn net.Conn, _ string) { _ = conn.Close() })
+	defer mgr.CloseAll()
+	mgr.SetCertDir(certDir)
+
+	// Starting a raw TLS listener must not touch certDir or auth-token.bin.
+	if _, err := mgr.AddListener("raw", "127.0.0.1:0", true, false); err != nil {
+		t.Fatalf("AddListener(raw): %v", err)
+	}
+	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
+		t.Fatalf("TLS-only raw listener should not create auth-token.bin, stat err=%v", err)
+	}
+	if _, isNull := mgr.GetVerifier("dns").(auth.NullVerifier); !isNull {
+		t.Fatal("expected NullVerifier before any cleartext listener is added")
+	}
+
+	// Adding a DNS listener later must lazily initialize auth-token.bin and a BindingVerifier.
+	if _, err := mgr.AddListener("dns", "127.0.0.1:0", false, false); err != nil {
+		t.Fatalf("AddListener(dns): %v", err)
+	}
+	if _, err := os.Stat(tokenPath); err != nil {
+		t.Fatalf("expected auth-token.bin to be created for DNS listener: %v", err)
+	}
+	if _, ok := mgr.GetVerifier("dns").(auth.BindingVerifier); !ok {
+		t.Fatalf("expected BindingVerifier for dns after AddListener, got %T", mgr.GetVerifier("dns"))
+	}
+}
+
 
 
 

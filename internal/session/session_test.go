@@ -783,3 +783,45 @@ func TestSendSOCKS5StartWithAuthIncludesRequestID(t *testing.T) {
 	}
 }
 
+func TestReverseSOCKS5ActivationGenerationChangesOnRestart(t *testing.T) {
+	m := NewManager()
+	m.Add(&Info{ID: "s1", Active: true, CreatedAt: time.Now()})
+	ac := m.getConn("s1")
+
+	activate := func(reqID, addr string) uint64 {
+		ready := make(chan error, 1)
+		ac.mu.Lock()
+		ac.socksReady = ready
+		ac.socksRequestID = reqID
+		ac.mu.Unlock()
+		if !m.HandleSOCKS5Ack("s1", reqID, "", addr) {
+			t.Fatalf("HandleSOCKS5Ack(%s) rejected", reqID)
+		}
+		if err := <-ready; err != nil {
+			t.Fatalf("HandleSOCKS5Ack(%s) err: %v", reqID, err)
+		}
+		gen, active := m.ReverseSOCKS5Activation("s1")
+		if !active {
+			t.Fatalf("expected active after %s", reqID)
+		}
+		return gen
+	}
+
+	gen1 := activate("req-1", "127.0.0.1:1080")
+	if !m.IsReverseSOCKS5ActivationCurrent("s1", gen1) {
+		t.Fatal("gen1 should be current before restart")
+	}
+
+	gen2 := activate("req-2", "127.0.0.1:1081")
+	if gen2 == gen1 {
+		t.Fatalf("expected new generation on successor activation, got %d == %d", gen2, gen1)
+	}
+	if m.IsReverseSOCKS5ActivationCurrent("s1", gen1) {
+		t.Fatal("stale gen1 must not be authorized by successor activation gen2")
+	}
+	if !m.IsReverseSOCKS5ActivationCurrent("s1", gen2) {
+		t.Fatal("gen2 should be current")
+	}
+}
+
+

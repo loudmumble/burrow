@@ -475,6 +475,9 @@ func runServer(cmd *cobra.Command, _ []string) {
 	if cfg.HTTPPath != "" {
 		lm.SetProfile(transport.Profile{HTTPPath: cfg.HTTPPath})
 	}
+	if !noTLS && certDir != "" {
+		lm.SetCertDir(certDir)
+	}
 	defer lm.CloseAll()
 
 	// By default, mTLS activates lazily on first payload generation via the Web API.
@@ -514,34 +517,15 @@ func runServer(cmd *cobra.Command, _ []string) {
 		lm.EnableMTLS(ca, cv, tokenPath)
 		useMTLS = true
 		fmt.Fprintf(serverLog, "[*] mTLS enabled at startup (CA: %s)\n", caPath)
-	} else if !noTLS && certDir != "" && (transportName == "dns" || transportName == "doh" || transportName == "icmp") {
-		// Authenticated E2E encryption on cleartext transports (DNS/DoH/ICMP)
-		// requires a challenge-response verifier bound to the shared token.
-		// Configure it at startup without forcing mTLS on TLS listeners or
-		// adding a token-store dependency to TLS-only deployments.
-		if mkErr := os.MkdirAll(certDir, 0700); mkErr != nil {
-			fmt.Fprintf(os.Stderr, "[!] Failed to create cert directory %s: %v\n", certDir, mkErr)
-			os.Exit(1)
-		}
-		tokenPath := filepath.Join(certDir, "auth-token.bin")
-		records, tokenErr := auth.LoadOrGenerateTokenRecords(tokenPath)
-		if tokenErr != nil {
-			fmt.Fprintf(os.Stderr, "[!] Failed to load/generate auth token: %v\n", tokenErr)
-			os.Exit(1)
-		}
-		cv, cvErr := auth.NewExpiringMultiChallengeVerifier(records)
-		if cvErr != nil {
-			fmt.Fprintf(os.Stderr, "[!] Failed to create challenge verifier: %v\n", cvErr)
-			os.Exit(1)
-		}
-		lm.SetTokenVerifier(cv, tokenPath)
-		fmt.Fprintf(serverLog, "[*] Cleartext E2E auth enabled (token: %s)\n", tokenPath)
 	}
 
 	useTLS := tlsCfg != nil
 	if _, err := lm.AddListener(transportName, listen, useTLS, useMTLS); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] %s transport listen error: %v\n", transportName, err)
 		os.Exit(1)
+	}
+	if !useMTLS && !noTLS && certDir != "" && (transportName == "dns" || transportName == "doh" || transportName == "icmp") {
+		fmt.Fprintf(serverLog, "[*] Cleartext E2E auth enabled (token: %s)\n", filepath.Join(certDir, "auth-token.bin"))
 	}
 
 	fmt.Fprintf(serverLog, "[*] Burrow server listening on %s (%s)\n", listen, transportName)
@@ -1340,7 +1324,8 @@ func handleReverseSOCKS5Stream(stream net.Conn, mgr *session.Manager, sessionID 
 		}
 	}()
 
-	if !mgr.IsReverseSOCKS5Active(sessionID) {
+	activationGen, active := mgr.ReverseSOCKS5Activation(sessionID)
+	if !active {
 		fmt.Fprintf(serverErrLog, "[!] Reverse SOCKS5 TCP rejected: reverse SOCKS5 not active on session %s\n", sessionID)
 		_, _ = stream.Write([]byte{0x00})
 		return
@@ -1361,7 +1346,7 @@ func handleReverseSOCKS5Stream(stream net.Conn, mgr *session.Manager, sessionID 
 		return
 	}
 	target := string(addrBuf)
-	if !mgr.IsReverseSOCKS5Active(sessionID) {
+	if !mgr.IsReverseSOCKS5ActivationCurrent(sessionID, activationGen) {
 		fmt.Fprintf(serverErrLog, "[!] Reverse SOCKS5 TCP rejected: authorization ended before dial on session %s\n", sessionID)
 		_, _ = stream.Write([]byte{0x00})
 		return
@@ -1419,7 +1404,8 @@ func handleReverseSOCKS5StreamUDP(stream net.Conn, mgr *session.Manager, session
 		}
 	}()
 
-	if !mgr.IsReverseSOCKS5Active(sessionID) {
+	activationGen, active := mgr.ReverseSOCKS5Activation(sessionID)
+	if !active {
 		fmt.Fprintf(serverErrLog, "[!] Reverse SOCKS5 UDP rejected: reverse SOCKS5 not active on session %s\n", sessionID)
 		_, _ = stream.Write([]byte{0x00, 0x00})
 		return
@@ -1454,7 +1440,7 @@ func handleReverseSOCKS5StreamUDP(stream net.Conn, mgr *session.Manager, session
 			return
 		}
 	}
-	if !mgr.IsReverseSOCKS5Active(sessionID) {
+	if !mgr.IsReverseSOCKS5ActivationCurrent(sessionID, activationGen) {
 		fmt.Fprintf(serverErrLog, "[!] Reverse SOCKS5 UDP rejected: authorization ended before dial on session %s\n", sessionID)
 		_, _ = stream.Write([]byte{0x00, 0x00})
 		return

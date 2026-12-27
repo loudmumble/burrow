@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -35,8 +37,9 @@ type Manager struct {
 	listeners map[string]*activeListener
 
 	cfgMu         sync.RWMutex
+	certDir       string        // optional directory for lazy cleartext auth-token.bin setup
 	mtlsCfg       *tls.Config   // nil until EnableMTLS is called
-	tokenVerifier auth.Verifier // nil until EnableMTLS is called
+	tokenVerifier auth.Verifier // nil until EnableMTLS or cleartext listener setup
 	tokenPath     string        // path to auth-token.bin for rotation
 	// verifiers stores all active verifiers for token rotation support
 	verifiers []auth.Verifier
@@ -53,6 +56,16 @@ func New(ctx context.Context, tlsCfg *tls.Config, onConn func(net.Conn, string))
 		onConn:    onConn,
 		listeners: make(map[string]*activeListener),
 	}
+}
+
+// SetCertDir configures the certificate/token directory used to lazily
+// initialize auth-token.bin when an encrypted cleartext listener (DNS/DoH/ICMP)
+// is started. It performs no filesystem I/O until such a listener is added,
+// keeping TLS-only deployments independent of the token store.
+func (m *Manager) SetCertDir(dir string) {
+	m.cfgMu.Lock()
+	m.certDir = dir
+	m.cfgMu.Unlock()
 }
 
 // SetProfile configures a transport profile (e.g. HTTPPath) applied to
@@ -112,6 +125,31 @@ func (m *Manager) installVerifierLocked(tokenVerifier auth.Verifier) {
 		m.verifiers[0] = m.verifiers[1]
 		m.verifiers[1] = tokenVerifier
 	}
+}
+
+// ensureCleartextTokenVerifier initializes the expiring challenge verifier from
+// m.certDir/auth-token.bin before an encrypted DNS, DoH, or ICMP listener binds.
+func (m *Manager) ensureCleartextTokenVerifier() error {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	if m.tokenVerifier != nil || m.tlsCfg == nil || m.certDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(m.certDir, 0700); err != nil {
+		return fmt.Errorf("create cert directory %s: %w", m.certDir, err)
+	}
+	tokenPath := filepath.Join(m.certDir, "auth-token.bin")
+	records, err := auth.LoadOrGenerateTokenRecords(tokenPath)
+	if err != nil {
+		return fmt.Errorf("load/generate auth token: %w", err)
+	}
+	cv, err := auth.NewExpiringMultiChallengeVerifier(records)
+	if err != nil {
+		return fmt.Errorf("create challenge verifier: %w", err)
+	}
+	m.tokenPath = tokenPath
+	m.installVerifierLocked(cv)
+	return nil
 }
 
 // EnableMTLS activates mutual TLS using the provided CA bundle and sets the
@@ -175,6 +213,14 @@ func (m *Manager) AddListener(transportName, addr string, useTLS, mtls bool) (we
 		mtls = false
 	case "quic":
 		useTLS = true
+	}
+
+	// Ensure authenticated E2E verifier is ready before any encrypted cleartext
+	// listener (DNS/DoH/ICMP) starts accepting connections.
+	if transportName == "dns" || transportName == "doh" || transportName == "icmp" {
+		if err := m.ensureCleartextTokenVerifier(); err != nil {
+			return web.ListenerInfo{}, err
+		}
 	}
 
 	var cfg *tls.Config
