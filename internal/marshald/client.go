@@ -82,6 +82,7 @@ type TaskHandler func(ctx context.Context, task Task) (string, error)
 // Client handles Marshald registration, heartbeats, and task polling for Burrow.
 type Client struct {
 	marshaldURL string
+	baseURL     *url.URL
 	dataDir     string
 	listenAddr  string
 	token       string
@@ -102,6 +103,29 @@ type Client struct {
 	agentID string
 }
 
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
 // NewClient creates a new Marshald client. Returns nil if marshaldURL is empty.
 // When TLS credentials are configured via BURROW_TLS_CERT/KEY/CA or present at
 // <dataDir>/svid/{cert.pem,key.pem,ca.pem}, the client wires a hot-reloading
@@ -110,7 +134,9 @@ type Client struct {
 // partial TLS credentials fail to load (or marshaldURL is non-HTTPS when mTLS
 // is configured), the client fails closed on all requests instead of falling
 // back to system roots or cleartext HTTP. When MARSHALD_API_TOKEN is set, it is
-// attached as a Bearer token on HTTPS requests only.
+// attached as a Bearer token on HTTPS requests only. Redirects are confined to
+// the configured origin, and pull-worker task RPCs require authenticated HTTPS
+// (mTLS credentials or MARSHALD_API_TOKEN).
 func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 	marshaldURL = strings.TrimRight(strings.TrimSpace(marshaldURL), "/")
 	if marshaldURL == "" {
@@ -118,6 +144,7 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 	}
 	dataDir = expandHomeDir(dataDir)
 	token := strings.TrimSpace(os.Getenv("MARSHALD_API_TOKEN"))
+	baseURL, baseParseErr := url.Parse(marshaldURL)
 
 	var (
 		rt        http.RoundTripper
@@ -125,10 +152,10 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 	)
 	tlsCfg, reloader, certPath, keyPath, certMod, keyMod, tlsErr := buildClientTLS(dataDir)
 	if tlsErr == nil && tlsCfg != nil {
-		if u, parseErr := url.Parse(marshaldURL); parseErr != nil || !strings.EqualFold(u.Scheme, "https") {
+		if baseParseErr != nil || !strings.EqualFold(baseURL.Scheme, "https") {
 			scheme := ""
-			if u != nil {
-				scheme = u.Scheme
+			if baseURL != nil {
+				scheme = baseURL.Scheme
 			}
 			tlsErr = fmt.Errorf("marshald: refusing non-HTTPS scheme %q when mTLS credentials are configured", scheme)
 		}
@@ -152,6 +179,7 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 
 	c := &Client{
 		marshaldURL: marshaldURL,
+		baseURL:     baseURL,
 		dataDir:     dataDir,
 		listenAddr:  listenAddr,
 		token:       token,
@@ -164,6 +192,9 @@ func NewClient(marshaldURL, dataDir, listenAddr string) *Client {
 				}
 				if (requireHTTPS || req.Header.Get("Authorization") != "") && !strings.EqualFold(req.URL.Scheme, "https") {
 					return fmt.Errorf("marshald: refusing redirect to non-HTTPS scheme %q", req.URL.Scheme)
+				}
+				if baseURL == nil || !sameOrigin(baseURL, req.URL) {
+					return fmt.Errorf("marshald: refusing cross-origin redirect to %s://%s", req.URL.Scheme, req.URL.Host)
 				}
 				return nil
 			},
@@ -548,10 +579,33 @@ func (c *Client) Heartbeat(ctx context.Context) error {
 	return nil
 }
 
+// requireAuthenticatedHTTPS ensures worker/task traffic always runs over HTTPS
+// with peer/client authentication (mTLS SVID or bearer token), keeping legacy
+// HTTP registration separate from worker activation.
+func (c *Client) requireAuthenticatedHTTPS(op string) error {
+	if c == nil {
+		return errors.New("marshald: nil client")
+	}
+	if c.tlsErr != nil {
+		return c.tlsErr
+	}
+	if c.baseURL == nil || !strings.EqualFold(c.baseURL.Scheme, "https") {
+		scheme := ""
+		if c.baseURL != nil {
+			scheme = c.baseURL.Scheme
+		}
+		return fmt.Errorf("marshald %s: requires HTTPS (got %q)", op, scheme)
+	}
+	if c.reloader == nil && c.token == "" {
+		return fmt.Errorf("marshald %s: requires mTLS credentials or MARSHALD_API_TOKEN", op)
+	}
+	return nil
+}
+
 // PollPendingTasks fetches tasks assigned to this agent in "submitted" state.
 func (c *Client) PollPendingTasks(ctx context.Context) ([]Task, error) {
-	if c == nil {
-		return nil, errors.New("marshald: nil client")
+	if err := c.requireAuthenticatedHTTPS("poll tasks"); err != nil {
+		return nil, err
 	}
 	agentID := c.AgentID()
 	if agentID == "" {
@@ -584,8 +638,8 @@ func (c *Client) PollPendingTasks(ctx context.Context) ([]Task, error) {
 
 // AcceptTask transitions a submitted task to "working" state.
 func (c *Client) AcceptTask(ctx context.Context, taskID string) error {
-	if c == nil {
-		return errors.New("marshald: nil client")
+	if err := c.requireAuthenticatedHTTPS("accept task"); err != nil {
+		return err
 	}
 	if taskID == "" {
 		return errors.New("marshald: empty task ID")
@@ -614,8 +668,8 @@ func (c *Client) FailTask(ctx context.Context, taskID, reason string) error {
 }
 
 func (c *Client) transitionTask(ctx context.Context, taskID, action, output string) error {
-	if c == nil {
-		return errors.New("marshald: nil client")
+	if err := c.requireAuthenticatedHTTPS("task " + action); err != nil {
+		return err
 	}
 	if taskID == "" {
 		return errors.New("marshald: empty task ID")
@@ -693,6 +747,9 @@ func (c *Client) RunWorker(ctx context.Context, interval time.Duration, handler 
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err := c.requireAuthenticatedHTTPS("worker"); err != nil {
+		return err
 	}
 	if c.AgentID() == "" {
 		c.RegisterContext(ctx)

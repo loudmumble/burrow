@@ -635,7 +635,7 @@ func TestClientRunWorkerRetriesFailedTerminalReports(t *testing.T) {
 	t.Setenv(tlsCertEnv, "")
 	t.Setenv(tlsKeyEnv, "")
 	t.Setenv(tlsCAEnv, "")
-	t.Setenv("MARSHALD_API_TOKEN", "")
+	t.Setenv("MARSHALD_API_TOKEN", "worker-retry-token")
 
 	var (
 		mu              sync.Mutex
@@ -649,7 +649,7 @@ func TestClientRunWorkerRetriesFailedTerminalReports(t *testing.T) {
 		allDoneOnce     sync.Once
 	)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
@@ -708,6 +708,7 @@ func TestClientRunWorkerRetriesFailedTerminalReports(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, t.TempDir(), "")
+	c.httpClient.Transport = srv.Client().Transport
 	c.setAgentID("agent-retry-1")
 
 	workerCtx, cancel := context.WithCancel(context.Background())
@@ -750,15 +751,16 @@ func TestClientRejectsNon2xxAndRespectsCanceledContextAndScopesCachedAgentID(t *
 	t.Setenv(tlsCertEnv, "")
 	t.Setenv(tlsKeyEnv, "")
 	t.Setenv(tlsCAEnv, "")
-	t.Setenv("MARSHALD_API_TOKEN", "")
+	t.Setenv("MARSHALD_API_TOKEN", "test-auth-token")
 
 	// 1. Non-2xx (e.g. 302 without Location) must be rejected by task/heartbeat methods.
-	redirNoLoc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	redirNoLoc := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusFound)
 	}))
 	defer redirNoLoc.Close()
 
 	c := NewClient(redirNoLoc.URL, t.TempDir(), "")
+	c.httpClient.Transport = redirNoLoc.Client().Transport
 	c.setAgentID("agent-302")
 	if err := c.Heartbeat(context.Background()); err == nil {
 		t.Fatal("expected Heartbeat to reject HTTP 302 without Location")
@@ -779,7 +781,7 @@ func TestClientRejectsNon2xxAndRespectsCanceledContextAndScopesCachedAgentID(t *
 	// 2. Pre-canceled context in RunWorker must not issue registration requests.
 	var regHits int
 	var mu sync.Mutex
-	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	regSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		regHits++
 		mu.Unlock()
@@ -790,6 +792,7 @@ func TestClientRejectsNon2xxAndRespectsCanceledContextAndScopesCachedAgentID(t *
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	cCanceled := NewClient(regSrv.URL, t.TempDir(), "")
+	cCanceled.httpClient.Transport = regSrv.Client().Transport
 	if err := cCanceled.RunWorker(canceledCtx, 15*time.Millisecond, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
@@ -802,7 +805,7 @@ func TestClientRejectsNon2xxAndRespectsCanceledContextAndScopesCachedAgentID(t *
 
 	// 3. Cached agent ID is scoped by marshaldURL and atomic saveAgentID preserves keypair.
 	dataDir := t.TempDir()
-	c1 := NewClient("http://marshald-a.local:9000", dataDir, "")
+	c1 := NewClient("https://marshald-a.local:9000", dataDir, "")
 	pub1, priv1, err := c1.loadOrCreateKeyPair()
 	if err != nil {
 		t.Fatalf("loadOrCreateKeyPair: %v", err)
@@ -816,13 +819,13 @@ func TestClientRejectsNon2xxAndRespectsCanceledContextAndScopesCachedAgentID(t *
 	}
 
 	// Same URL reloads cached agent ID.
-	c1Again := NewClient("http://marshald-a.local:9000", dataDir, "")
+	c1Again := NewClient("https://marshald-a.local:9000", dataDir, "")
 	if got := c1Again.AgentID(); got != "agent-from-a" {
 		t.Fatalf("same URL AgentID() = %q, want agent-from-a", got)
 	}
 
 	// Different URL must NOT adopt stale agent ID from server A.
-	c2 := NewClient("http://marshald-b.local:9000", dataDir, "")
+	c2 := NewClient("https://marshald-b.local:9000", dataDir, "")
 	if got := c2.AgentID(); got != "" {
 		t.Fatalf("different URL AgentID() = %q, want empty", got)
 	}
@@ -831,7 +834,7 @@ func TestClientRejectsNon2xxAndRespectsCanceledContextAndScopesCachedAgentID(t *
 	var reRegMu sync.Mutex
 	reRegistered := make(chan struct{})
 	var reRegOnce sync.Once
-	reRegSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	reRegSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reRegMu.Lock()
 		defer reRegMu.Unlock()
 		switch {
@@ -859,6 +862,7 @@ func TestClientRejectsNon2xxAndRespectsCanceledContextAndScopesCachedAgentID(t *
 	defer reRegSrv.Close()
 
 	cStale := NewClient(reRegSrv.URL, t.TempDir(), "")
+	cStale.httpClient.Transport = reRegSrv.Client().Transport
 	cStale.setAgentID("stale-id")
 	staleCtx, staleCancel := context.WithCancel(context.Background())
 	staleDone := make(chan error, 1)
@@ -940,7 +944,7 @@ func TestClientRunWorkerDropsPermanent4xxTerminalReports(t *testing.T) {
 	t.Setenv(tlsCertEnv, "")
 	t.Setenv(tlsKeyEnv, "")
 	t.Setenv(tlsCAEnv, "")
-	t.Setenv("MARSHALD_API_TOKEN", "")
+	t.Setenv("MARSHALD_API_TOKEN", "worker-4xx-token")
 
 	for _, code := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict} {
 		if !isPermanentReportError(&httpStatusError{statusCode: code, msg: "perm"}) {
@@ -962,7 +966,7 @@ func TestClientRunWorkerDropsPermanent4xxTerminalReports(t *testing.T) {
 		doneOnce   sync.Once
 	)
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
@@ -1002,6 +1006,7 @@ func TestClientRunWorkerDropsPermanent4xxTerminalReports(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, t.TempDir(), "")
+	c.httpClient.Transport = srv.Client().Transport
 	c.setAgentID("agent-perm-drop")
 
 	workerCtx, cancel := context.WithCancel(context.Background())
@@ -1031,3 +1036,147 @@ func TestClientRunWorkerDropsPermanent4xxTerminalReports(t *testing.T) {
 		t.Fatalf("expected 429 report to be retried, got %d attempts", retryTries)
 	}
 }
+
+func TestClientWorkerRequiresAuthenticatedHTTPS(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "")
+
+	var (
+		mu          sync.Mutex
+		regRequests int
+		taskHits    int
+	)
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/tasks") {
+			taskHits++
+		}
+		if r.URL.Path == "/agents" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"agents": []interface{}{}})
+			return
+		}
+		if r.URL.Path == "/agents" && r.Method == http.MethodPost {
+			regRequests++
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"agent": map[string]string{"agent_id": "legacy-http-agent", "name": unitName},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpSrv.Close()
+
+	// 1. Legacy HTTP registration without mTLS/token still works,
+	//    while worker and task RPCs fail closed without issuing task requests.
+	cHTTP := NewClient(httpSrv.URL, t.TempDir(), "")
+	cHTTP.RegisterContext(context.Background())
+	if got := cHTTP.AgentID(); got != "legacy-http-agent" {
+		t.Fatalf("legacy HTTP RegisterContext AgentID() = %q, want legacy-http-agent", got)
+	}
+	if err := cHTTP.RunWorker(context.Background(), 15*time.Millisecond, nil); err == nil {
+		t.Fatal("expected RunWorker to fail closed over cleartext HTTP")
+	}
+	if _, err := cHTTP.PollPendingTasks(context.Background()); err == nil {
+		t.Fatal("expected PollPendingTasks to fail closed over cleartext HTTP")
+	}
+	if err := cHTTP.AcceptTask(context.Background(), "t-1"); err == nil {
+		t.Fatal("expected AcceptTask to fail closed over cleartext HTTP")
+	}
+	if err := cHTTP.CompleteTask(context.Background(), "t-1", "out"); err == nil {
+		t.Fatal("expected CompleteTask to fail closed over cleartext HTTP")
+	}
+	if err := cHTTP.FailTask(context.Background(), "t-1", "err"); err == nil {
+		t.Fatal("expected FailTask to fail closed over cleartext HTTP")
+	}
+	mu.Lock()
+	gotTaskHits := taskHits
+	mu.Unlock()
+	if gotTaskHits != 0 {
+		t.Fatalf("expected 0 task requests over cleartext HTTP, got %d", gotTaskHits)
+	}
+
+	// 2. Unauthenticated HTTPS (no mTLS credentials and no bearer token) must also fail closed for worker traffic.
+	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request on unauthenticated HTTPS worker: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpsSrv.Close()
+
+	cUnauthHTTPS := NewClient(httpsSrv.URL, t.TempDir(), "")
+	cUnauthHTTPS.httpClient.Transport = httpsSrv.Client().Transport
+	cUnauthHTTPS.setAgentID("unauth-https-agent")
+	if err := cUnauthHTTPS.RunWorker(context.Background(), 15*time.Millisecond, nil); err == nil {
+		t.Fatal("expected RunWorker to fail closed on HTTPS without mTLS or bearer token")
+	}
+	if _, err := cUnauthHTTPS.PollPendingTasks(context.Background()); err == nil {
+		t.Fatal("expected PollPendingTasks to fail closed on HTTPS without mTLS or bearer token")
+	}
+}
+
+func TestClientRejectsCrossOriginHTTPSRedirect(t *testing.T) {
+	t.Setenv(tlsCertEnv, "")
+	t.Setenv(tlsKeyEnv, "")
+	t.Setenv(tlsCAEnv, "")
+	t.Setenv("MARSHALD_API_TOKEN", "secret-bearer-token")
+
+	var (
+		mu           sync.Mutex
+		otherHits    int
+		sameOrigHits int
+	)
+	otherOriginSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		otherHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherOriginSrv.Close()
+
+	primarySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tasks/t-1/complete":
+			// Body-preserving 307 cross-origin HTTPS redirect (same host, different port).
+			http.Redirect(w, r, otherOriginSrv.URL+"/steal", http.StatusTemporaryRedirect)
+		case "/agents/a1/heartbeat":
+			// Same-origin HTTPS path redirect must remain allowed.
+			http.Redirect(w, r, "/v1/agents/a1/heartbeat", http.StatusTemporaryRedirect)
+		case "/v1/agents/a1/heartbeat":
+			mu.Lock()
+			sameOrigHits++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer primarySrv.Close()
+
+	c := NewClient(primarySrv.URL, t.TempDir(), "")
+	c.httpClient.Transport = primarySrv.Client().Transport
+	c.setAgentID("a1")
+
+	if err := c.CompleteTask(context.Background(), "t-1", "sensitive-result"); err == nil {
+		t.Fatal("expected cross-origin HTTPS redirect to be rejected")
+	}
+	mu.Lock()
+	gotOtherHits := otherHits
+	mu.Unlock()
+	if gotOtherHits != 0 {
+		t.Fatalf("cross-origin redirect target received %d request(s), want 0", gotOtherHits)
+	}
+
+	if err := c.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("expected same-origin HTTPS path redirect to succeed, got: %v", err)
+	}
+	mu.Lock()
+	gotSameHits := sameOrigHits
+	mu.Unlock()
+	if gotSameHits != 1 {
+		t.Fatalf("expected 1 same-origin redirected request, got %d", gotSameHits)
+	}
+}
+
