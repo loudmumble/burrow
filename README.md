@@ -1900,3 +1900,8 @@ This codebase is anchored to commit **2b1de54** — the last verified stable sta
 
 **Anchor commit:** `2b1de5422c78c8321162532def36906fce873857`
 
+---
+
+### Commercial Licensing, Audits & Advisory
+Maintained by **loudmumble LLC** ([loudmumble.com](https://loudmumble.com)).  
+Available for agentic AI & MCP security audits, sovereign local-first AI isolation pilots, custom security tooling, and commercial licensing inquiries: **dev@loudmumble.com**.
